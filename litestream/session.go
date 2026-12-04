@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -12,77 +13,34 @@ import (
 
 	ls "github.com/benbjohnson/litestream"
 	_ "github.com/mattn/go-sqlite3" // registers the sqlite3 driver with VFS support
-	"github.com/superfly/ltx"
+	"github.com/psanford/sqlite3vfs"
 )
 
-// Session is one request-scoped SQLite connection over a registered VFS.
-// The flush barrier MUST run on the same connection/VFS instance that
-// performed the transaction (spec §8).
+// Session is a SQLite connection over a fixed replica snapshot. It may serve
+// multiple serialized reads, or one write transaction and its flush barrier.
 type Session struct {
 	dbVFS      *Database
 	dbFileName string
 	conn       *sql.Conn
 	db         *sql.DB
 
-	// writeVFS is the dedicated write-mode VFS registered for this session
-	// (non-nil only for write sessions). It exists only while the lease is
-	// held (invariant 5) and is discarded on close.
-	writeVFS *wrapperVFS
+	vfs     *wrapperVFS
+	replica *sessionReplica
 
-	// sessionVFS is the wrapper that owns this session's request-scoped VFS
-	// state. It is nil for legacy opens that use the shared client.
-	sessionVFS *wrapperVFS
-
-	mu        sync.Mutex
-	writeFile *ls.VFSFile
-	writeOn   bool
-	closed    bool
+	mu      sync.Mutex
+	writeOn bool
+	closed  bool
 }
 
 var globalSessionSeq atomic.Uint64
 
-// OpenRead opens a read-only session against the remote replica state
-// (spec §9). No local database file is hydrated (invariant 11). It uses the
-// shared replica client (legacy listing path); OpenReadWithManifest is the
-// manifest-backed path.
-func (d *Database) OpenRead(ctx context.Context, dbName string) (*Session, error) {
-	return d.OpenReadWithManifest(ctx, dbName, nil)
-}
-
-// OpenReadWithManifest opens a read session whose restore plan comes from the
-// durable manifest. A non-nil files slice (including an empty one) means the
-// manifest exists; nil means a legacy replica and the shared client lists
-// levels as before.
-func (d *Database) OpenReadWithManifest(ctx context.Context, dbName string, files []*ltx.FileInfo) (*Session, error) {
-	fileName := fmt.Sprintf("walrusd_%s_%d.db", sanitize(dbName), globalSessionSeq.Add(1))
-	var state *vfsSession
-	if files != nil {
-		mc := newManifestClient(d.client, files)
-		state = &vfsSession{inner: d.Bridge.newInnerVFS(mc, false), client: mc}
-		d.wrapper.registerSession(fileName, state)
+// OpenReadSnapshot opens a read-only session over the selected replica view.
+// The client must have a nonempty, restorable LTX chain.
+func (d *Database) OpenReadSnapshot(ctx context.Context, dbName string, client ls.ReplicaClient) (*Session, error) {
+	if err := requireSnapshotStart(ctx, client); err != nil {
+		return nil, fmt.Errorf("litestream: open read snapshot: %w", err)
 	}
-	dsn := fmt.Sprintf("file:%s?vfs=%s&mode=ro&_query_only=1", fileName, d.VFSName)
-	db, err := sql.Open("sqlite3", dsn)
-	if err != nil {
-		if state != nil {
-			d.wrapper.unregisterSession(fileName)
-		}
-		return nil, fmt.Errorf("litestream: open read: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-	// The VFS open behind db.Conn can block in waitForRestorePlan past every
-	// caller deadline (uncancellable CGO on a sick replica). The caller's own
-	// context deadline bounds the wait. The registry is a sync.Map in the
-	// vendored sqlite3vfs, so session opens do not serialize.
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		db.Close()
-		if state != nil {
-			d.wrapper.unregisterSession(fileName)
-		}
-		return nil, fmt.Errorf("litestream: conn: %w", err)
-	}
-	return &Session{dbVFS: d, dbFileName: fileName, conn: conn, db: db, sessionVFS: d.wrapper}, nil
+	return d.openSnapshot(ctx, dbName, client, d.wrapper, d.VFSName, false)
 }
 
 // ReadDSN returns the SQLite DSN for the host's own SQLite connection to
@@ -154,85 +112,79 @@ func (d *Database) HasLTX(ctx context.Context) (bool, error) {
 // of it on a stalled LIST.
 const hasLTXProbeTimeout = 5 * time.Second
 
-// OpenWrite opens a read-write session with VFS write mode enabled from the
-// start. Litestream only honors write mode at VFS-open; a read-mode open
-// would block waiting for remote LTX files that do not exist for a new
-// database. Call only while holding the database lease (invariant 5);
-// DisableWrite must follow in the same request (spec §8).
-func (d *Database) OpenWrite(ctx context.Context, dbName string) (*Session, error) {
-	return d.OpenWriteWithManifest(ctx, dbName, nil)
+// OpenWriteSnapshot opens a writable session over the selected replica view
+// while the caller holds the database lease. The client must stage uploads
+// privately. Call DisableWrite after committing, or Close to discard the session.
+func (d *Database) OpenWriteSnapshot(ctx context.Context, dbName string, client ls.ReplicaClient) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	vfs, err := d.ensureWriteVFS()
+	if err != nil {
+		return nil, err
+	}
+	return d.openSnapshot(ctx, dbName, client, vfs, d.writeVFSName, true)
 }
 
-// OpenWriteWithManifest opens a read-write session whose restore plan comes
-// from the durable manifest. A nil files slice selects the legacy listing
-// path. Call only while holding the database lease (invariant 5).
-func (d *Database) OpenWriteWithManifest(ctx context.Context, dbName string, files []*ltx.FileInfo) (*Session, error) {
-	// One write VFS per database profile; each transaction gets its own
-	// connection and VFSFile on that shared registration.
-	w, err := d.ensureWriteVFS()
-	if err != nil {
+func (d *Database) openSnapshot(ctx context.Context, dbName string, client ls.ReplicaClient, vfs *wrapperVFS, vfsName string, write bool) (_ *Session, retErr error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := w.ensureBufferRoot(); err != nil {
-		return nil, err
+	seq := globalSessionSeq.Add(1)
+	name := fmt.Sprintf("walrusd_%s_%d.db", sanitize(dbName), seq)
+	replica := &sessionReplica{ReplicaClient: client}
+	inner := d.Bridge.newInnerVFS(replica, write)
+	// The snapshot index never changes. Upstream still requires a positive
+	// ticker interval, and treats a zero write interval as periodic sync.
+	inner.PollInterval = time.Duration(math.MaxInt64)
+	inner.WriteSyncInterval = -1
+
+	params := "mode=ro&_query_only=1"
+	if write {
+		root, err := vfs.ensureBufferRoot()
+		if err != nil {
+			return nil, err
+		}
+		inner.WriteBufferPath = filepath.Join(root, fmt.Sprintf("write-buffer-%d", seq))
+		params = "mode=rw"
 	}
 
-	seq := globalSessionSeq.Add(1)
-	fileName := fmt.Sprintf("walrusd_%s_%d.db", sanitize(dbName), seq)
-	var state *vfsSession
-	if files != nil {
-		mc := newManifestClient(d.client, files)
-		state = &vfsSession{inner: d.Bridge.newInnerVFS(mc, true), client: mc}
-		if root, err := w.ensureBufferRoot(); err == nil {
-			// Keep this session's Litestream write buffer inside the wrapper's
-			// removable directory instead of letting Litestream create its
-			// own litestream-vfs-* temp dir per session.
-			state.inner.WriteBufferPath = filepath.Join(root, fmt.Sprintf("write-buffer-%d", seq))
+	vfs.registerSession(name, &vfsSession{inner: inner})
+	s := &Session{dbVFS: d, dbFileName: name, vfs: vfs, replica: replica}
+	defer func() {
+		if retErr != nil {
+			_ = s.Close()
 		}
-		w.registerSession(fileName, state)
-	}
-	dsn := fmt.Sprintf("file:%s?vfs=%s&mode=rw", fileName, d.writeVFSName)
-	db, err := sql.Open("sqlite3", dsn)
+	}()
+
+	db, err := sql.Open("sqlite3", fmt.Sprintf("file:%s?vfs=%s&%s", name, vfsName, params))
 	if err != nil {
-		if state != nil {
-			w.unregisterSession(fileName)
-		}
-		_ = w.discardBuffers()
-		return nil, fmt.Errorf("litestream: open write: %w", err)
+		return nil, fmt.Errorf("litestream: open snapshot: %w", err)
 	}
+	s.db = db
 	db.SetMaxOpenConns(1)
-	conn, err := db.Conn(ctx)
+	// The driver opens SQLite synchronously. Bind the request before xOpen
+	// so restore planning and the initial object reads can be canceled.
+	replica.setRequest(ctx, false)
+	defer replica.clearRequest()
+	s.conn, err = db.Conn(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
 	if err != nil {
-		db.Close()
-		if state != nil {
-			w.unregisterSession(fileName)
-		}
-		_ = w.discardBuffers()
 		return nil, fmt.Errorf("litestream: conn: %w", err)
 	}
-	s := &Session{dbVFS: d, dbFileName: fileName, conn: conn, db: db, writeVFS: w, sessionVFS: w}
-	if err := s.EnableWrite(); err != nil {
-		conn.Close()
-		db.Close()
-		if state != nil {
-			w.unregisterSession(fileName)
-		}
-		_ = w.discardBuffers()
-		return nil, err
-	}
+	s.writeOn = write
 	return s, nil
 }
 
-// TXID returns the remote Litestream TXID this session observes (spec §9
-// read-after-write).
+// TXID returns the position observed by this session's VFS file.
 func (s *Session) TXID() (string, error) {
-	var txid string
-	if err := s.Run(context.Background(), func(conn *sql.Conn) error {
-		return conn.QueryRowContext(context.Background(), "PRAGMA litestream_txid").Scan(&txid)
-	}); err != nil {
-		return "", fmt.Errorf("litestream: read txid: %w", err)
+	file, err := s.vfs.File(s.dbFileName)
+	if err != nil {
+		return "", err
 	}
-	return txid, nil
+	return file.Pos().TXID.String(), nil
 }
 
 // NextTXID returns the TXID this session's flush will write: the last
@@ -240,69 +192,65 @@ func (s *Session) TXID() (string, error) {
 // only pending write (the runtime's contract: one write transaction per
 // session, one flush at disable).
 func (s *Session) NextTXID() (string, error) {
-	file, err := s.vfsFile()
+	file, err := s.vfs.File(s.dbFileName)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%016x", uint64(file.Pos().TXID)+1), nil
+	return (file.Pos().TXID + 1).String(), nil
 }
 
-// EnableWrite turns on VFS write mode for this session's file.
-func (s *Session) EnableWrite() error {
-	file, err := s.vfsFile()
+// DisableWrite is the synchronous flush barrier on the same VFS file that
+// ran the SQL transaction. Call only after committing: this stages dirty
+// pages as a private LTX file and does not publish the replica snapshot.
+func (s *Session) DisableWrite(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errSessionClosed
+	}
+	if !s.writeOn {
+		return errors.New("litestream: write mode not enabled on this session")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	file, err := s.vfs.File(s.dbFileName)
 	if err != nil {
 		return err
 	}
-	if err := file.SetWriteEnabled(true); err != nil {
-		return fmt.Errorf("litestream: enable write: %w", err)
+	// The caller must have released its write lock before the barrier.
+	// Otherwise upstream waits on its private context instead of ctx.
+	if file.LockType() >= sqlite3vfs.LockReserved {
+		return errors.New("litestream: flush barrier requires a completed transaction")
 	}
-	s.mu.Lock()
-	s.writeFile = file
-	s.writeOn = true
-	s.mu.Unlock()
-	return nil
-}
-
-// DisableWrite is the MANDATORY flush barrier (spec §8): synchronously
-// flushes dirty pages as a remote LTX file; returns an error on upload
-// failure or Litestream conflict. Same VFS file as the transaction.
-func (s *Session) DisableWrite() error {
-	s.mu.Lock()
-	file := s.writeFile
-	s.mu.Unlock()
-	if file == nil {
-		return errors.New("litestream: write mode not enabled on this session")
-	}
+	s.replica.setRequest(ctx, true)
+	defer s.replica.clearRequest()
 	if err := file.SetWriteEnabled(false); err != nil {
 		return fmt.Errorf("litestream: flush barrier failed: %w", err)
 	}
-	s.mu.Lock()
 	s.writeOn = false
-	s.mu.Unlock()
-	return nil
+	return ctx.Err()
 }
 
-// SQLConn exposes the dedicated database/sql connection for the request
-// callback. All SQL MUST run on this single connection so the flush barrier
-// lands on the same VFS file (spec §8).
-func (s *Session) SQLConn() *sql.Conn { return s.conn }
-
-// Run executes fn on this session's dedicated connection.
-//
-// The vendored sqlite3vfs dispatches through a sync.Map, so statement-level
-// VFS callbacks do not serialize on a process-global lock. fn still MUST NOT
-// call back into the runtime (WithRead, WithWrite, ReadDSN, new database
-// registration): a nested write contends with the transaction fn is running,
-// and a nested open would register a second VFS for the same database.
+// Run executes fn on this session's dedicated connection and uses ctx for
+// its replica I/O. fn must finish using the connection and any rows before
+// returning, and must not re-enter the runtime.
 func (s *Session) Run(ctx context.Context, fn func(*sql.Conn) error) error {
 	s.mu.Lock()
-	conn := s.conn
-	closed := s.closed
-	s.mu.Unlock()
-	if closed || conn == nil {
-		return errors.New("litestream: session is closed")
+	defer s.mu.Unlock()
+	if s.closed {
+		return errSessionClosed
 	}
-	return fn(conn)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.replica.setRequest(ctx, false)
+	defer s.replica.clearRequest()
+	err := fn(s.conn)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 // Exec runs a statement on this session's dedicated connection.
@@ -316,32 +264,21 @@ func (s *Session) Exec(ctx context.Context, query string, args ...any) (sql.Resu
 	return result, err
 }
 
-// Query runs a query on this session's dedicated connection.
-func (s *Session) Query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	var rows *sql.Rows
-	err := s.Run(ctx, func(conn *sql.Conn) error {
-		var err error
-		rows, err = conn.QueryContext(ctx, query, args...)
-		return err
-	})
-	return rows, err
-}
-
-// Close closes the session. If write mode is still enabled the caller lost
-// the flush barrier; Close surfaces that as an error after cleanup.
+// Close discards local state without uploading. If write mode is still
+// enabled it also reports that no flush barrier succeeded.
 func (s *Session) Close() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	writeOn := s.writeOn
-	s.writeFile = nil
-	s.mu.Unlock()
+	// The upstream VFS attempts a final sync on dirty close. Reject it even
+	// before it builds an LTX stream; only DisableWrite authorizes uploads.
+	s.replica.close()
 
 	var errs []error
-	if writeOn {
+	if s.writeOn {
 		errs = append(errs, errors.New("litestream: session closed with write mode still enabled (flush barrier skipped)"))
 	}
 	if s.conn != nil {
@@ -356,51 +293,10 @@ func (s *Session) Close() error {
 		}
 		s.db = nil
 	}
-	if s.writeVFS != nil {
-		s.writeVFS.forgetFile(s.dbFileName)
-		if err := s.writeVFS.discardBuffers(); err != nil {
-			errs = append(errs, err)
-		}
-		s.writeVFS = nil
-	} else if s.dbVFS != nil {
-		s.dbVFS.wrapper.forgetFile(s.dbFileName)
-		if err := s.dbVFS.wrapper.discardBuffers(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if s.sessionVFS != nil {
-		s.sessionVFS.unregisterSession(s.dbFileName)
-		s.sessionVFS = nil
+	s.vfs.forgetFile(s.dbFileName)
+	s.vfs.unregisterSession(s.dbFileName)
+	if err := s.vfs.discardBuffers(); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
-}
-
-// ManifestFiles returns the file list captured by this session's manifest
-// client, including the file just flushed. It returns nil for legacy opens.
-func (s *Session) ManifestFiles() []*ltx.FileInfo {
-	if s.sessionVFS == nil {
-		return nil
-	}
-	sess := s.sessionVFS.session(s.dbFileName)
-	if sess == nil || sess.client == nil {
-		return nil
-	}
-	return sess.client.Files()
-}
-
-// WriteOn reports whether write mode is currently enabled.
-func (s *Session) WriteOn() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.writeOn
-}
-
-// vfsFile returns the concrete litestream VFSFile captured by the wrapper
-// for this session's database file.
-func (s *Session) vfsFile() (*ls.VFSFile, error) {
-	w := s.writeVFS
-	if w == nil {
-		w = s.dbVFS.wrapper
-	}
-	return w.File(s.dbFileName)
 }

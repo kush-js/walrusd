@@ -3,6 +3,7 @@ package runtime_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -187,7 +188,8 @@ func (s *releaseErrorStore) ReplaceIfToken(ctx context.Context, key, expectedTok
 	token, err := s.MemoryStore.ReplaceIfToken(ctx, key, expectedToken, body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil && !s.failed {
+	var record lease.Record
+	if err == nil && !s.failed && json.Unmarshal(body, &record) == nil && record.State == lease.StateReleased {
 		s.failed = true
 		return token, errors.New("injected lost release response")
 	}

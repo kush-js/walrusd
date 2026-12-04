@@ -77,6 +77,8 @@ export interface ReadOptions {
   sql: string;
   params?: unknown[];
   consistency?: "remote_committed";
+  /** Require a committed snapshot at or after this TXID, e.g. from write(). */
+  minTxid?: string;
 }
 
 export interface ReadResult {
@@ -375,6 +377,7 @@ export class WalrusdDatabase {
       sql: options.sql,
       params: serializeParams(options.params),
       consistency: options.consistency,
+      min_txid: options.minTxid,
     });
     const deadline = Date.now() + this.defaultDeadlineMs;
     const res = await this.native.read(this.handle, request, deadline);

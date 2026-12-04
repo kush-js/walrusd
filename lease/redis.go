@@ -3,7 +3,6 @@ package lease
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -38,12 +37,16 @@ func NewRedisStore(ctx context.Context, opts RedisOptions) (*RedisStore, error) 
 	if opts.Addr == "" {
 		return nil, errors.New("lease: redis addr is required")
 	}
+	// A retry of a committed CAS whose reply was lost could turn an
+	// ambiguous result into a spurious conflict on the now-obsolete token.
 	client := redis.NewClient(&redis.Options{
-		Addr:        opts.Addr,
-		Password:    opts.Password,
-		DB:          opts.DB,
-		DialTimeout: 3 * time.Second,
-		ReadTimeout: 3 * time.Second,
+		Addr:                  opts.Addr,
+		Password:              opts.Password,
+		DB:                    opts.DB,
+		DialTimeout:           leaseStoreTimeout,
+		ReadTimeout:           leaseStoreTimeout,
+		ContextTimeoutEnabled: true,
+		MaxRetries:            -1,
 	})
 	if err := client.Ping(ctx).Err(); err != nil {
 		_ = client.Close()

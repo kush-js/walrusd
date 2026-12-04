@@ -22,6 +22,9 @@ import (
 // FormatVersion is the lease record format (spec §7.1).
 const FormatVersion = 1
 
+// leaseStoreTimeout bounds individual operations outside the acquire budget.
+const leaseStoreTimeout = 3 * time.Second
+
 // State is the lease state.
 type State string
 
@@ -39,13 +42,14 @@ type Record struct {
 	LeaseID       string    `json:"lease_id"`
 	Epoch         uint64    `json:"epoch"`
 	ExpiresAt     time.Time `json:"expires_at"`
+	Head          string    `json:"head,omitempty"`
 }
 
 // Config controls lease timing (spec §7.4).
 type Config struct {
 	Duration           time.Duration // 30s
 	ClockSkewAllowance time.Duration // 2s
-	AcquireRetryBudget time.Duration // 3s
+	AcquireRetryBudget time.Duration // 3s; zero allows one immediate acquisition attempt
 	RetryBackoffMin    time.Duration // 25ms
 	RetryBackoffMax    time.Duration // 500ms
 	// Now overrides the clock for tests.
@@ -88,10 +92,24 @@ type Manager struct {
 // channel so the next local waiter can retry immediately. Cross-process
 // contention still falls back to the jittered timer.
 type flight struct {
-	mu   sync.Mutex
+	gate gate
 	ch   chan struct{}
 	refs int
 }
+
+// gate serializes operations without trapping a canceled waiter on a mutex.
+type gate chan struct{}
+
+func (g gate) lock(ctx context.Context) error {
+	select {
+	case g <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g gate) unlock() { <-g }
 
 // keyFunc derives the lease key for a database.
 type keyFunc func(d identity.DatabaseID) string
@@ -114,19 +132,20 @@ func NewManager(store Store, owner string, cfg Config, keyFn keyFunc) *Manager {
 }
 
 // Held is a successfully acquired lease. The internal version is the
-// fencing token used for every conditional replace: renewal rotates it, so
-// callers must go through Manager.Release/Abandon rather than reading it.
+// fencing token used for every conditional replace. Operations on the same
+// Held (including heartbeat, publication, and release) are serialized.
 type Held struct {
 	key string
+	op  gate
 
 	mu      sync.Mutex
 	record  Record
 	version string
-	lost    bool
+	loss    error
 
-	stop      chan struct{} // closed to end the renewal loop
-	done      chan struct{} // closed when the renewal loop has exited
-	maxExpiry time.Time     // hard cap on renewal; beyond this the lease expires
+	cancelRenewal context.CancelFunc
+	stopping      <-chan struct{}
+	maxExpiry     time.Time // hard cap on renewal; beyond this the lease expires
 }
 
 // LeaseID returns the acquired lease ID.
@@ -150,31 +169,40 @@ func (h *Held) ExpiresAt() time.Time {
 	return h.record.ExpiresAt
 }
 
-// Lost reports whether renewal observed a lost lease (conflict or store
-// failure). A lost lease must never flush or release.
+// Head returns the manifest head acquired or confirmed by this holder.
+func (h *Held) Head() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.record.Head
+}
+
+// Lost reports whether the handle is no longer usable for publication or
+// release, including when a store failure made ownership uncertain.
 func (h *Held) Lost() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.lost
+	return h.loss != nil
 }
 
-// snapshot returns the current record and fencing token.
-func (h *Held) snapshot() (Record, string) {
+// snapshot returns the current record, fencing token, and ownership error.
+func (h *Held) snapshot() (Record, string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.record, h.version
+	return h.record, h.version, h.loss
 }
 
-// markLost flags the lease as no longer provably ours and ends renewal.
-func (h *Held) markLost() {
+// markLost invalidates the handle and ends renewal, retaining the reason
+// so loss due to an unconfirmed CAS isn't reported as a definite CAS miss.
+func (h *Held) markLost(err error) error {
 	h.mu.Lock()
-	h.lost = true
+	if h.loss == nil {
+		h.loss = err
+	}
 	h.mu.Unlock()
+	h.cancelRenewal()
+	return err
 }
 
-// Acquire acquires the lease for db before any SQLite write begins
-// (spec §7.2). It is single-flight per database ID inside this process and
-// bounded by cfg.AcquireRetryBudget; on timeout it returns ClassBusy.
 // AcquireKey acquires a lease stored under an explicit key. It is used for
 // auxiliary locks (for example a database's compaction lock) that must not
 // collide with the write lease.
@@ -185,6 +213,9 @@ func (m *Manager) AcquireKey(ctx context.Context, db identity.DatabaseID, key st
 	return m.acquireSingleFlight(ctx, db, key)
 }
 
+// Acquire acquires the lease for db before any SQLite write begins
+// (spec §7.2). Local queueing and retry share cfg.AcquireRetryBudget; on
+// budget exhaustion it returns ClassBusy.
 func (m *Manager) Acquire(ctx context.Context, db identity.DatabaseID, rootPrefix ...string) (*Held, error) {
 	key := ""
 	if m.keys != nil {
@@ -199,66 +230,92 @@ func (m *Manager) Acquire(ctx context.Context, db identity.DatabaseID, rootPrefi
 	return m.acquireSingleFlight(ctx, db, key)
 }
 
-func (m *Manager) acquireSingleFlight(ctx context.Context, db identity.DatabaseID, key string) (*Held, error) {
+func (m *Manager) acquireSingleFlight(parent context.Context, db identity.DatabaseID, key string) (*Held, error) {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	retry := m.cfg.AcquireRetryBudget > 0
+	timeout := m.cfg.AcquireRetryBudget
+	if !retry {
+		timeout = leaseStoreTimeout // one bounded store attempt, no waiting
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
 	m.flightMu.Lock()
 	fl, ok := m.flights[key]
 	if !ok {
-		fl = &flight{ch: make(chan struct{})}
+		fl = &flight{gate: make(gate, 1), ch: make(chan struct{})}
 		m.flights[key] = fl
 	}
 	fl.refs++
 	m.flightMu.Unlock()
+	defer func() {
+		// The map stays bounded by in-flight acquisitions.
+		m.flightMu.Lock()
+		fl.refs--
+		if fl.refs == 0 {
+			delete(m.flights, key)
+		}
+		m.flightMu.Unlock()
+	}()
 
-	fl.mu.Lock()
-	held, err := m.acquireLocked(ctx, db, key, fl)
-	fl.mu.Unlock()
-	// Drop the queue once no caller is waiting on it. The map stays bounded
-	// by in-flight acquisitions, not by databases ever seen.
-	m.flightMu.Lock()
-	fl.refs--
-	if fl.refs <= 0 && m.flights[key] == fl {
-		delete(m.flights, key)
+	if retry {
+		if err := fl.gate.lock(ctx); err != nil {
+			if err := parent.Err(); err != nil {
+				return nil, err
+			}
+			return nil, m.acquireBusy()
+		}
+	} else {
+		select {
+		case fl.gate <- struct{}{}:
+		default:
+			return nil, m.acquireBusy()
+		}
 	}
-	m.flightMu.Unlock()
+	defer fl.gate.unlock()
+
+	held, err := m.acquireLocked(ctx, db, key, fl, retry)
+	if err != nil {
+		if err := parent.Err(); err != nil {
+			return nil, err
+		}
+		if retry && ctx.Err() != nil {
+			return nil, m.acquireBusy()
+		}
+	}
 	return held, err
 }
 
-func (m *Manager) acquireLocked(ctx context.Context, db identity.DatabaseID, key string, fl *flight) (*Held, error) {
-	start := time.Now() // monotonic; the budget must not depend on cfg.Now
-	var lastErr error
-	attempt := 0
-	for {
-		// Capture the notification channel before checking the store. If a
-		// local Release happens between the check and the wait, the closed
-		// channel wakes us immediately.
-		waitCh := m.waitChannel(fl)
-		held, err := m.acquireOnce(ctx, db, key)
-		if err == nil {
-			return held, nil
-		}
-		if !errors.Is(err, errRetry) {
+func (m *Manager) acquireLocked(ctx context.Context, db identity.DatabaseID, key string, fl *flight, retry bool) (*Held, error) {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		lastErr = err
-		if time.Since(start) > m.cfg.AcquireRetryBudget || ctx.Err() != nil {
-			break
+		// Capture the notification before checking the store so a local
+		// release between the check and the wait isn't missed.
+		waitCh := m.waitChannel(fl)
+		held, err := m.acquireOnce(ctx, db, key)
+		if err != errRetry {
+			return held, err
 		}
-		// A local release wakes us immediately. The jittered timer remains
-		// the fallback for a lease held by another process (spec §7.4:
-		// 25ms..500ms).
+		if !retry {
+			return nil, m.acquireBusy()
+		}
+
 		timer := time.NewTimer(m.retryDelay(attempt))
 		select {
 		case <-waitCh:
-			timer.Stop()
 		case <-timer.C:
 		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
 		}
-		attempt++
+		timer.Stop()
 	}
-	_ = lastErr
-	return nil, walrusderr.Busy("lease held by another owner", int64(m.cfg.RetryBackoffMax/time.Millisecond))
+}
+
+func (m *Manager) acquireBusy() error {
+	return walrusderr.Busy("lease held by another owner", int64(m.cfg.RetryBackoffMax/time.Millisecond))
 }
 
 // retryDelay grows from RetryBackoffMin toward RetryBackoffMax, with jitter in
@@ -322,9 +379,7 @@ var errRetry = errors.New("lease: retry")
 func (m *Manager) acquireOnce(ctx context.Context, db identity.DatabaseID, key string) (*Held, error) {
 	body, version, err := m.store.Get(ctx, key)
 	if errors.Is(err, ErrNotFound) {
-		rec := m.newRecord(db, 0)
-		rec.Epoch = 1
-		return m.create(ctx, key, rec)
+		return m.create(ctx, key, m.newRecord(db, 0, ""))
 	}
 	if err != nil {
 		return nil, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "read lease", err)
@@ -340,16 +395,16 @@ func (m *Manager) acquireOnce(ctx context.Context, db identity.DatabaseID, key s
 	now := m.cfg.now()
 	safelyExpired := rec.ExpiresAt.Before(now.Add(-m.cfg.ClockSkewAllowance))
 	if rec.State == StateHeld && !safelyExpired {
-		return nil, fmt.Errorf("%w: held and unexpired", errRetry)
+		return nil, errRetry
 	}
 
 	// Present and (released or safely expired): conditional replace with a
 	// new lease ID and epoch+1 (spec §7.2 step 3).
-	next := m.newRecord(db, rec.Epoch)
+	next := m.newRecord(db, rec.Epoch, rec.Head)
 	return m.replace(ctx, key, version, next)
 }
 
-func (m *Manager) newRecord(db identity.DatabaseID, prevEpoch uint64) Record {
+func (m *Manager) newRecord(db identity.DatabaseID, prevEpoch uint64, head string) Record {
 	now := m.cfg.now()
 	return Record{
 		FormatVersion: FormatVersion,
@@ -359,6 +414,7 @@ func (m *Manager) newRecord(db identity.DatabaseID, prevEpoch uint64) Record {
 		LeaseID:       NewID(),
 		Epoch:         prevEpoch + 1,
 		ExpiresAt:     now.Add(m.cfg.Duration),
+		Head:          head,
 	}
 }
 
@@ -367,10 +423,13 @@ func (m *Manager) create(ctx context.Context, key string, rec Record) (*Held, er
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	version, err := m.store.CreateIfAbsent(ctx, key, body)
 	if errors.Is(err, ErrAlreadyExists) || errors.Is(err, ErrConflict) {
 		// Lost a concurrent create: reread and retry (spec §7.2 step 5).
-		return nil, fmt.Errorf("%w: lost create race", errRetry)
+		return nil, errRetry
 	}
 	if err != nil {
 		return nil, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "create lease", err)
@@ -383,10 +442,13 @@ func (m *Manager) replace(ctx context.Context, key, expectedVersion string, rec 
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	version, err := m.store.ReplaceIfToken(ctx, key, expectedVersion, body)
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
 		// Never overwrite without the retrieved token (spec §7.2 step 5).
-		return nil, fmt.Errorf("%w: CAS conflict on acquire", errRetry)
+		return nil, errRetry
 	}
 	if err != nil {
 		return nil, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "replace lease", err)
@@ -396,10 +458,17 @@ func (m *Manager) replace(ctx context.Context, key, expectedVersion string, rec 
 
 // newHeld wraps an acquired record with its renewal loop.
 func (m *Manager) newHeld(key string, rec Record, version string) *Held {
-	held := &Held{key: key, record: rec, version: version, maxExpiry: rec.ExpiresAt.Add(2 * m.cfg.Duration)}
-	held.stop = make(chan struct{})
-	held.done = make(chan struct{})
-	go m.renewLoop(held)
+	ctx, cancel := context.WithCancel(context.Background())
+	held := &Held{
+		key:           key,
+		op:            make(gate, 1),
+		record:        rec,
+		version:       version,
+		cancelRenewal: cancel,
+		stopping:      ctx.Done(),
+		maxExpiry:     rec.ExpiresAt.Add(2 * m.cfg.Duration),
+	}
+	go m.renewLoop(ctx, held)
 	return held
 }
 
@@ -412,8 +481,7 @@ func (m *Manager) newHeld(key string, rec Record, version string) *Held {
 // net and must survive a stuck-but-alive process. The loop also ends at
 // Release/Abandon, or when renewal fails — after which the lease expires on
 // its own and Held.Lost reports that it is no longer ours.
-func (m *Manager) renewLoop(held *Held) {
-	defer close(held.done)
+func (m *Manager) renewLoop(ctx context.Context, held *Held) {
 	interval := m.cfg.Duration / 3
 	if interval <= 0 {
 		interval = time.Millisecond
@@ -422,88 +490,151 @@ func (m *Manager) renewLoop(held *Held) {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-held.stop:
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		rec, version := held.snapshot()
-		next := m.cfg.now().Add(m.cfg.Duration)
-		if next.After(held.maxExpiry) {
-			return // hold window exhausted; let the lease expire
-		}
-		rec.ExpiresAt = next
-		body, err := json.Marshal(rec)
-		if err != nil {
-			held.markLost()
+		if !m.renew(ctx, held) {
 			return
 		}
-		newVersion, err := m.store.ReplaceIfToken(context.Background(), held.key, version, body)
-		if err != nil {
-			held.markLost()
-			return
-		}
-		held.mu.Lock()
-		held.record.ExpiresAt = rec.ExpiresAt
-		held.version = newVersion
-		held.mu.Unlock()
 	}
 }
 
-// stopRenewal ends the renewal loop and waits for any in-flight renewal so
-// the fencing token is stable afterwards.
-func (m *Manager) stopRenewal(held *Held) {
-	if held.stop == nil {
-		return
+func (m *Manager) renew(ctx context.Context, held *Held) bool {
+	if held.op.lock(ctx) != nil {
+		return false
+	}
+	defer held.op.unlock()
+	rec, version, loss := held.snapshot()
+	now := m.cfg.now()
+	next := now.Add(m.cfg.Duration)
+	if loss != nil || next.After(held.maxExpiry) {
+		return false
+	}
+	remaining := m.effectiveRemaining(rec, now)
+	if remaining <= 0 {
+		held.markLost(walrusderr.New(walrusderr.ClassLeaseConflict, "lease expired before renewal"))
+		return false
+	}
+	rec.ExpiresAt = next
+	ctx, cancel := context.WithTimeout(ctx, min(remaining, leaseStoreTimeout))
+	defer cancel()
+	return m.replaceHeld(ctx, held, rec, version, "renew lease") == nil
+}
+
+func (m *Manager) effectiveRemaining(rec Record, now time.Time) time.Duration {
+	return rec.ExpiresAt.Add(-m.cfg.ClockSkewAllowance).Sub(now)
+}
+
+// Publish selects head with the currently held fencing token. Callers must
+// upload the candidate before publishing it. An unconfirmed store result
+// invalidates held; a new acquisition recovers whichever head the store kept.
+func (m *Manager) Publish(ctx context.Context, held *Held, head string) error {
+	if held == nil {
+		return walrusderr.New(walrusderr.ClassLeaseConflict, "no lease held for publication")
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseStoreTimeout)
+	defer cancel()
+	if err := held.op.lock(ctx); err != nil {
+		return err
+	}
+	defer held.op.unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	rec, version, loss := held.snapshot()
+	if loss != nil {
+		return loss
 	}
 	select {
-	case <-held.stop:
+	case <-held.stopping:
+		return walrusderr.New(walrusderr.ClassLeaseConflict, "lease stopped before publication")
 	default:
-		close(held.stop)
 	}
-	<-held.done
+	remaining := m.effectiveRemaining(rec, m.cfg.now())
+	if remaining <= 0 {
+		return held.markLost(walrusderr.New(walrusderr.ClassLeaseConflict, "lease expired before publication"))
+	}
+	rec.Head = head
+	ctx, cancelWrite := context.WithTimeout(ctx, remaining)
+	defer cancelWrite()
+	return m.replaceHeld(ctx, held, rec, version, "publish lease head")
 }
 
-// Release conditionally replaces the lease with state=released using the
-// fencing token held by the lease owner (spec §7.3). It keeps the record
-// and its epoch history. A conflict (or a vanished key, e.g. store data
-// loss) returns ClassLeaseConflict: never ack on a token that is not
-// provably still ours — the caller retries idempotently.
-func (m *Manager) Release(ctx context.Context, held *Held) error {
-	if held == nil {
-		return nil
-	}
-	m.stopRenewal(held)
-	rec, version := held.snapshot()
-	rec.State = StateReleased
-	rec.ExpiresAt = m.cfg.now() // released leases are immediately takeable
+// replaceHeld updates the record while the caller holds held.op.
+func (m *Manager) replaceHeld(ctx context.Context, held *Held, rec Record, version, action string) error {
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	_, err = m.store.ReplaceIfToken(ctx, held.key, version, body)
+	if err := ctx.Err(); err != nil {
+		return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, action, err)
+	}
+	nextVersion, err := m.store.ReplaceIfToken(ctx, held.key, version, body)
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
-		// The token moved, so the lease is no longer ours. Wake local
-		// waiters to re-read the store rather than sitting on the jittered
-		// timer.
 		m.notifyWaiters(held.key)
-		return walrusderr.New(walrusderr.ClassLeaseConflict, "stale lease release (successor owns lease)")
+		return held.markLost(walrusderr.New(walrusderr.ClassLeaseConflict, "stale lease: "+action))
 	}
 	if err != nil {
+		return held.markLost(walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, action+" not confirmed", err))
+	}
+
+	// Even if cancellation raced the reply, a confirmed CAS rotated the
+	// token. Record it before releasing the gate for Release or Publish.
+	held.mu.Lock()
+	held.record, held.version = rec, nextVersion
+	held.mu.Unlock()
+	return nil
+}
+
+// Release conditionally changes state to released using the holder's
+// current fencing token, preserving the selected head and epoch. It never
+// acknowledges a release if ownership cannot be proved.
+func (m *Manager) Release(ctx context.Context, held *Held) error {
+	if held == nil {
+		return nil
+	}
+	held.cancelRenewal()
+	ctx, cancel := context.WithTimeout(ctx, leaseStoreTimeout)
+	defer cancel()
+	if err := held.op.lock(ctx); err != nil {
 		return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "release lease", err)
+	}
+	defer held.op.unlock()
+
+	rec, version, loss := held.snapshot()
+	if loss != nil {
+		return loss
+	}
+	now := m.cfg.now()
+	remaining := m.effectiveRemaining(rec, now)
+	if rec.State != StateHeld || remaining <= 0 {
+		return held.markLost(walrusderr.New(walrusderr.ClassLeaseConflict, "stale lease release"))
+	}
+	rec.State = StateReleased
+	rec.ExpiresAt = now // released leases are immediately takeable
+	ctx, cancelWrite := context.WithTimeout(ctx, remaining)
+	defer cancelWrite()
+	if err := m.replaceHeld(ctx, held, rec, version, "release lease"); err != nil {
+		return err
 	}
 	m.notifyWaiters(held.key)
 	return nil
 }
 
-// Abandon ends renewal without touching the store: the lease is left to
-// expire on its own. Use on paths that must not release (a flush that was
-// not confirmed may have forked the chain; releasing would hand the lease
-// to a successor while our upload is still ambiguous).
+// Abandon invalidates the handle without writing to the store. The record
+// is left to expire on its own.
 func (m *Manager) Abandon(held *Held) {
 	if held == nil {
 		return
 	}
-	m.stopRenewal(held)
+	held.cancelRenewal()
+	ctx, cancel := context.WithTimeout(context.Background(), leaseStoreTimeout)
+	defer cancel()
+	if held.op.lock(ctx) == nil {
+		defer held.op.unlock()
+	}
+	held.markLost(walrusderr.New(walrusderr.ClassLeaseConflict, "lease abandoned"))
 }
 
 // jitter returns a random duration in [min, max].

@@ -243,6 +243,40 @@ describe("concurrency", () => {
     await db.close();
   });
 
+  test("native overload rejects excess reads without mixing accepted results", async () => {
+    const db = freshDB();
+    const database = d(uniq("users/overload"));
+    try {
+      await db.write({
+        database,
+        idempotencyKey: uniq("k"),
+        statements: [
+          { sql: "CREATE TABLE t (v INTEGER)" },
+          { sql: "INSERT INTO t VALUES (100)" },
+        ],
+      });
+      const read = (i) => db.read({ database, sql: "SELECT v + ? AS score FROM t", params: [i] });
+      // Submit in one JS turn so delivery cannot free an admission slot.
+      const results = await Promise.allSettled(Array.from({ length: 128 }, (_, i) => read(i)));
+      let accepted = 0;
+      let overloaded = 0;
+      for (const [i, result] of results.entries()) {
+        if (result.status === "fulfilled") {
+          assert.equal(result.value.rows[0].score, 100 + i);
+          accepted++;
+        } else {
+          assert.ok(result.reason instanceof WalrusdError);
+          assert.equal(result.reason.code, "DB_NATIVE_OVERLOADED");
+          overloaded++;
+        }
+      }
+      assert.ok(accepted > 0 && overloaded > 0, "the burst should succeed up to the native limit");
+      assert.equal((await read(200)).rows[0].score, 300, "draining work restores admission");
+    } finally {
+      await db.close();
+    }
+  });
+
   test("reads during writes never fail", async () => {
     const db = freshDB();
     const id = uniq("users/rw");

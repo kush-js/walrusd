@@ -61,7 +61,7 @@ int s3vfsNew(char* name, int maxPathName) {
 
 int s3vfsOpen(sqlite3_vfs* vfs, const char * name, sqlite3_file* file, int flags, int *outFlags) {
   int ret = goVFSOpen(vfs, name, file, flags, outFlags);
-  file->pMethods = &s3vfs_io_methods;
+  file->pMethods = ret == SQLITE_OK ? &s3vfs_io_methods : NULL;
   return ret;
 }
 

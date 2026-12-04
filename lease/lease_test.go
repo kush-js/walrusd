@@ -3,6 +3,7 @@ package lease_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -82,18 +83,31 @@ func asHint(err error, target *walrusderr.RetryAfterHint) bool {
 }
 
 func TestAcquireAfterRelease(t *testing.T) {
-	m, _ := newManager(t, nil)
+	m, store := newManager(t, nil)
 	d := db(t)
 	held, err := m.Acquire(context.Background(), d)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := m.Publish(context.Background(), held, "manifest-a"); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if got := held.Head(); got != "manifest-a" {
+		t.Fatalf("held head = %q, want manifest-a", got)
+	}
 	if err := m.Release(context.Background(), held); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	next, err := m.Acquire(context.Background(), d)
+	cfg := lease.DefaultConfig()
+	cfg.AcquireRetryBudget = 0
+	other := lease.NewManager(store, "api-next", cfg, nil)
+	next, err := other.Acquire(context.Background(), d)
 	if err != nil {
 		t.Fatalf("reacquire: %v", err)
+	}
+	defer other.Abandon(next)
+	if got := next.Head(); got != "manifest-a" {
+		t.Fatalf("head after release and handoff = %q, want manifest-a", got)
 	}
 	if next.Epoch() != held.Epoch()+1 {
 		t.Fatalf("epoch = %d, want %d", next.Epoch(), held.Epoch()+1)
@@ -105,25 +119,188 @@ func TestAcquireAfterRelease(t *testing.T) {
 
 func TestAcquireTakeoverAfterExpiry(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
-	var clock atomic.Value
-	clock.Store(now)
-	m, _ := newManager(t, func(c *lease.Config) { c.Now = func() time.Time { return clock.Load().(time.Time) } })
+	m, store := newManager(t, func(c *lease.Config) {
+		c.Now = func() time.Time { return now }
+		c.AcquireRetryBudget = 0
+	})
 	d := db(t)
-	if _, err := m.Acquire(context.Background(), d); err != nil {
+	ctx := context.Background()
+	old, err := m.Acquire(ctx, d)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer m.Abandon(old)
+	if err := m.Publish(ctx, old, "manifest-a"); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
 	// Still held: busy.
-	if _, err := m.Acquire(context.Background(), d); walrusderr.ClassOf(err) != walrusderr.ClassBusy {
+	if _, err := m.Acquire(ctx, d); walrusderr.ClassOf(err) != walrusderr.ClassBusy {
 		t.Fatalf("expected busy, got %v", err)
 	}
-	// Advance past expiry + skew: takeover succeeds with epoch bump.
-	clock.Store(now.Add(35 * time.Second))
-	taken, err := m.Acquire(context.Background(), d)
+	// The two local clocks are controlled independently to test that a
+	// still-locally-live handle cannot overwrite the successor's token.
+	cfg := lease.DefaultConfig()
+	cfg.Now = func() time.Time { return now.Add(35 * time.Second) }
+	other := lease.NewManager(store, "api-next", cfg, nil)
+	taken, err := other.Acquire(ctx, d)
 	if err != nil {
 		t.Fatalf("takeover: %v", err)
 	}
+	defer other.Abandon(taken)
 	if taken.Epoch() != 2 {
 		t.Fatalf("epoch = %d, want 2", taken.Epoch())
+	}
+	if got := taken.Head(); got != "manifest-a" {
+		t.Fatalf("head after takeover = %q, want manifest-a", got)
+	}
+	if err := other.Publish(ctx, taken, "manifest-b"); err != nil {
+		t.Fatalf("successor publish: %v", err)
+	}
+	if err := m.Publish(ctx, old, "obsolete-candidate"); walrusderr.ClassOf(err) != walrusderr.ClassLeaseConflict {
+		t.Fatalf("stale publication = %v, want DB_LEASE_CONFLICT", err)
+	}
+	if err := other.Release(ctx, taken); err != nil {
+		t.Fatalf("successor release: %v", err)
+	}
+	next, err := other.Acquire(ctx, d)
+	if err != nil {
+		t.Fatalf("reacquire: %v", err)
+	}
+	defer other.Abandon(next)
+	if got := next.Head(); got != "manifest-b" {
+		t.Fatalf("head after stale publication = %q, want manifest-b", got)
+	}
+}
+
+func TestPublishRejectsCancellationAndExpiry(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	var clock atomic.Value
+	clock.Store(now)
+	m, store := newManager(t, func(c *lease.Config) {
+		c.Now = func() time.Time { return clock.Load().(time.Time) }
+	})
+	ctx := context.Background()
+	d := db(t)
+	held, err := m.Acquire(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Abandon(held)
+	if err := m.Publish(ctx, held, "manifest-a"); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := m.Publish(canceled, held, "canceled-candidate"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled publication = %v, want context canceled", err)
+	}
+	clock.Store(held.ExpiresAt().Add(-lease.DefaultConfig().ClockSkewAllowance))
+	if err := m.Publish(ctx, held, "expired-candidate"); walrusderr.ClassOf(err) != walrusderr.ClassLeaseConflict {
+		t.Fatalf("expired publication = %v, want DB_LEASE_CONFLICT", err)
+	}
+	body, _, err := store.Get(ctx, d.LeaseKey(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec lease.Record
+	if err := json.Unmarshal(body, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Head != "manifest-a" {
+		t.Fatalf("head after canceled or expired publication = %q, want manifest-a", rec.Head)
+	}
+}
+
+func TestAcquireRecoversUnconfirmedPublish(t *testing.T) {
+	ctx := context.Background()
+	d := db(t)
+	now := time.Unix(1_000_000, 0)
+	cfg := lease.DefaultConfig()
+	cfg.Now = func() time.Time { return now }
+	store := lease.NewMemoryStore()
+	lostReply := errors.New("lease CAS reply lost")
+	m := lease.NewManager(&countingStore{
+		Store:        store,
+		afterReplace: func(context.Context) error { return lostReply },
+	}, "api-test", cfg, nil)
+	held, err := m.Acquire(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Abandon(held)
+	if err := m.Publish(ctx, held, "manifest-a"); walrusderr.ClassOf(err) != walrusderr.ClassRemoteUnavailable || !errors.Is(err, lostReply) {
+		t.Fatalf("unconfirmed publication = %v, want retryable store error", err)
+	}
+	if !held.Lost() {
+		t.Fatal("unconfirmed publication left the handle usable")
+	}
+
+	cfg.Now = func() time.Time { return now.Add(time.Minute) }
+	other := lease.NewManager(store, "api-next", cfg, nil)
+	next, err := other.Acquire(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Abandon(next)
+	if got := next.Head(); got != "manifest-a" {
+		t.Fatalf("recovered head = %q, want manifest-a", got)
+	}
+}
+
+type blockingReadStore struct {
+	lease.Store
+	enter chan struct{}
+}
+
+func (s *blockingReadStore) Get(ctx context.Context, _ string) ([]byte, string, error) {
+	select {
+	case s.enter <- struct{}{}:
+	case <-ctx.Done():
+	}
+	<-ctx.Done()
+	return nil, "", ctx.Err()
+}
+
+func TestAcquireWaitCancelsWhileQueued(t *testing.T) {
+	store := &blockingReadStore{Store: lease.NewMemoryStore(), enter: make(chan struct{})}
+	cfg := lease.DefaultConfig()
+	cfg.AcquireRetryBudget = 5 * time.Second
+	m := lease.NewManager(store, "api-test", cfg, nil)
+	d := db(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan struct{})
+	defer func() {
+		cancel()
+		<-first
+	}()
+	go func() {
+		defer close(first)
+		_, _ = m.Acquire(ctx, d)
+	}()
+	select {
+	case <-store.enter:
+	case <-time.After(time.Second):
+		t.Fatal("first acquisition did not start reading the store")
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelWait()
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := m.Acquire(waitCtx, d)
+		waitErr <- err
+	}()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued acquisition = %v, want deadline exceeded", err)
+		}
+	case <-store.enter:
+		t.Fatal("second acquisition reached the store while the first was still there")
+	case <-time.After(time.Second):
+		t.Fatal("queued acquisition did not return on its deadline")
 	}
 }
 

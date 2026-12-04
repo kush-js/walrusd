@@ -9,9 +9,8 @@ embedded runtime.
 
 - Any API instance can serve any request for any user — no writer fleet, no
   routing layer, no sticky sessions.
-- Writes are serialized per user by a Redis/Valkey lease and
-  acknowledged only after the transaction is flushed to object storage.
-  Durability is confirmed by flush, never by elapsed time.
+- Writes are acknowledged only after the Redis/Valkey lease selects the
+  staged LTX and its committed manifest is visible in object storage.
 - Reads see only remote-committed state, through Litestream's VFS, with no
   local hydration.
 - Go core (CGO), exposed to Node.js and Bun through one Node-API addon
@@ -80,7 +79,7 @@ flowchart LR
 
     subgraph OS["Object storage (S3)"]
         direction TB
-        R["replica/\n(LTX files + manifest.json)"]
+        R["replica/\n(LTX segments + committed manifests)"]
     end
 
     LF -- "read: no lease,\nremote-committed state" --> R
@@ -95,8 +94,8 @@ exclusion comes from the lease object, not from where a request lands.
 
 ### Write path
 
-Every mutation follows the same five steps; the ack means the data is in
-object storage, not just in some process's memory:
+The acknowledgment means both the LTX segment and its commit marker are
+durable in object storage:
 
 ```mermaid
 sequenceDiagram
@@ -111,8 +110,10 @@ sequenceDiagram
     L-->>R: lease held
     R->>V: open write-mode session
     C->>V: SQL transaction (fn)
-    V->>O: flush LTX file (synchronous, before release)
-    R->>O: write replica/manifest.json (the open index)
+    V->>O: stage immutable LTX
+    R->>O: stage manifest
+    R->>L: select manifest (Lua CAS)
+    R->>O: publish committed marker
     R->>L: release (Lua CAS)
     R-->>C: ack + TXID
     Note over C,O: crash anywhere? retry with the same<br/>idempotency key — the result is deduplicated
@@ -185,6 +186,14 @@ signing region comes from the profile's `region`, else `AWS_REGION`, else
 `AWS_DEFAULT_REGION`. `provider: "memory"` runs the same write/flush/read
 path fully in-process for unit tests, with no object storage or network.
 The same code runs unchanged on Node.js.
+For read-after-write across processes, pass the returned `txid` as
+`minTxid` on a subsequent `read`.
+
+**Upgrading an existing deployment:** stop all old writers before starting
+this version. Existing replicas are readable and migrate on the first new
+write. After migration, old runtimes do not understand new segments; do not
+roll back to them. Redis/Valkey must retain its publication state across
+restarts and failover.
 An executable conformance suite for Bun lives in
 `bindings/bun/walrusd.test.ts` (`bun test bindings/bun/walrusd.test.ts` after
 pointing `WALRUSD_TEST_FILE_ROOT` at a temp dir).

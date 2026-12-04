@@ -6,19 +6,19 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/superfly/ltx"
+	"github.com/mattn/go-sqlite3"
 
 	"walrusd/cache"
 	"walrusd/identity"
 	"walrusd/lease"
 	"walrusd/litestream"
 	"walrusd/observability"
+	"walrusd/replica"
 	"walrusd/walrusderr"
 )
 
@@ -41,11 +41,8 @@ type Config struct {
 	RequireFlushBeforeRelease bool
 }
 
-// CompactionConfig keeps the replica chain bounded. Compaction merges a
-// level's files once it holds more than Threshold files, cascading upward,
-// and deletes the merged sources after Retention. It runs under the write
-// lease, after a write has flushed, so the chain the next writer appends to
-// is already small.
+// CompactionConfig keeps active restore plans small. Segments are only
+// collected after a newer fenced manifest has retired them.
 type CompactionConfig struct {
 	Enabled bool
 	// Interval is retained for configuration compatibility. Compaction is
@@ -93,6 +90,7 @@ type Runtime struct {
 	compactionLeases *lease.Manager
 	reads            *cache.Cache
 	metrics          *observability.Registry
+	localLeases      bool
 
 	compactCh      chan compactionJob
 	compactCancel  context.CancelFunc
@@ -116,45 +114,11 @@ type compactionJob struct {
 }
 
 type databaseEntry struct {
-	key     string
-	vfs     *litestream.Database
-	refs    int
-	evicted bool
-}
-
-var errReadSessionClosed = errors.New("runtime: cached read session closed")
-
-type cachedReadSession struct {
-	session   *litestream.Session
-	metricsID string
-
-	mu     sync.Mutex
-	closed bool
-}
-
-func newCachedReadSession(s *litestream.Session, metricsID string) *cachedReadSession {
-	return &cachedReadSession{session: s, metricsID: metricsID}
-}
-
-func (s *cachedReadSession) Key() string { return s.session.Key() }
-
-func (s *cachedReadSession) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	return s.session.Close()
-}
-
-func (s *cachedReadSession) run(ctx context.Context, fn func(*sql.Conn) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errReadSessionClosed
-	}
-	return s.session.Run(ctx, fn)
+	key       string
+	vfs       *litestream.Database
+	refs      int
+	evicted   bool
+	readEpoch atomic.Uint64
 }
 
 // New validates configuration (spec §16: reject settings that release a
@@ -180,6 +144,7 @@ func New(store lease.Store, owner string, cfg Config) (*Runtime, error) {
 	if min := cfg.Compaction.Timeout + cfg.Lease.ClockSkewAllowance + 2*time.Second; compactionCfg.Duration < min {
 		compactionCfg.Duration = min
 	}
+	_, localLeases := store.(*lease.MemoryStore)
 	rt := &Runtime{
 		cfg:              cfg,
 		bridge:           litestream.NewBridge(lsCfg),
@@ -187,6 +152,7 @@ func New(store lease.Store, owner string, cfg Config) (*Runtime, error) {
 		compactionLeases: lease.NewManager(store, owner, compactionCfg, nil),
 		reads:            cache.New(cfg.MaxReadInstances, cfg.ReadInstanceIdleTTL),
 		metrics:          observability.NewRegistry(),
+		localLeases:      localLeases,
 		dbs:              make(map[string]*list.Element),
 		dbOrder:          list.New(),
 		dbLimit:          dbLimit,
@@ -384,106 +350,6 @@ func (r *Runtime) ReadDSN(ctx context.Context, d DatabaseDescriptor) (_ string, 
 	return entry.vfs.ReadDSN(ctx, db.ID), nil
 }
 
-func (r *Runtime) WithRead(ctx context.Context, d DatabaseDescriptor, fn func(*sql.Conn) error) (err error) {
-	db, err := d.Identity()
-	if err != nil {
-		return walrusderr.Wrap(walrusderr.ClassInvalidArgument, "database id", err)
-	}
-	metricsID := db.String()
-	defer func() {
-		if err != nil {
-			r.metrics.Record(metricsID, func(m *observability.Metrics) { m.ReadFailures++ })
-		}
-	}()
-	defer func() { err = walrusderr.WithDatabase(err, metricsID) }()
-	entry, err := r.database(d, db)
-	if err != nil {
-		return err
-	}
-	defer r.releaseDatabase(entry)
-	vfs := entry.vfs
-	// Bound reads even for callers without a deadline. Parent cancellation
-	// still wins: the effective deadline is min(parent, timeout).
-	if r.cfg.RequestTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.cfg.RequestTimeout)
-		defer cancel()
-	}
-	key := vfs.Key
-	if inst, ok := r.reads.Get(key); ok {
-		r.metrics.Record(metricsID, func(m *observability.Metrics) { m.ReadCacheHits++ })
-		session, ok := inst.(*cachedReadSession)
-		if !ok {
-			r.reads.Evict(key)
-		} else {
-			err := session.run(ctx, fn)
-			if err == nil {
-				return nil
-			}
-			r.reads.Evict(key)
-			if !errors.Is(err, errReadSessionClosed) {
-				return walrusderr.Wrap(classifySQLError(err), "read failed", err)
-			}
-		}
-	}
-	// The durable manifest makes an open one GET instead of one LIST per
-	// level. Legacy replicas (no manifest) still probe and list.
-	files, hasManifest, err := vfs.ReadManifest(ctx)
-	if err != nil {
-		return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "read manifest", err)
-	}
-	if hasManifest && len(files) == 0 {
-		return withEmptyRead(ctx, fn)
-	}
-	if !hasManifest {
-		has, err := vfs.HasLTX(ctx)
-		if err != nil {
-			return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "probe replica", err)
-		}
-		if !has {
-			return withEmptyRead(ctx, fn)
-		}
-	}
-	var session *litestream.Session
-	if hasManifest {
-		session, err = vfs.OpenReadWithManifest(ctx, db.ID, files)
-	} else {
-		session, err = vfs.OpenRead(ctx, db.ID)
-	}
-	if err != nil {
-		return wrapSessionOpenError("open read session", err)
-	}
-	r.metrics.Record(metricsID, func(m *observability.Metrics) { m.ReadOpens++ })
-	cached := newCachedReadSession(session, metricsID)
-	if err := cached.run(ctx, fn); err != nil {
-		_ = cached.Close()
-		return walrusderr.Wrap(classifySQLError(err), "read failed", err)
-	}
-	r.reads.Put(cached)
-	return nil
-}
-
-// withEmptyRead serves one read against an empty database: no LTX exists,
-// so every table is absent. An in-memory query-only connection gives exact
-// empty-DB SQLite semantics without touching the VFS.
-func withEmptyRead(ctx context.Context, fn func(*sql.Conn) error) error {
-	mem, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "open empty read session", err)
-	}
-	defer mem.Close()
-	mem.SetMaxOpenConns(1)
-	conn, err := mem.Conn(ctx)
-	if err != nil {
-		return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "open empty read session", err)
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `PRAGMA query_only=ON`); err != nil {
-		return walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "open empty read session", err)
-	}
-	return fn(conn)
-}
-
 // WriteResult carries the remote TXID observed after a successful write for
 // read-after-write consistency (spec §9).
 type WriteResult struct {
@@ -496,14 +362,24 @@ type WriteResult struct {
 // WithWrite executes one serialized mutation with the exact sequence from
 // spec §8:
 //
-//	conditionally acquire lease -> enable VFS write mode -> run and commit
-//	SQLite transaction -> disable write mode (MANDATORY flush barrier) ->
-//	conditionally release lease -> acknowledge.
+//	acquire lease -> run and commit SQLite transaction -> stage LTX and
+//	manifest -> select the manifest by lease CAS -> publish its durable
+//	marker -> release lease -> acknowledge.
 //
 // Retryable failures repeat the whole operation with the same idempotency
 // key. On any failure from acquisition through flush it never reports
 // success, never releases with a stale token, and discards the write session.
-func (r *Runtime) WithWrite(ctx context.Context, d DatabaseDescriptor, idempotencyKey string, fn func(*sql.Conn) error) (_ WriteResult, retErr error) {
+func (r *Runtime) WithWrite(ctx context.Context, d DatabaseDescriptor, idempotencyKey string, fn func(*sql.Conn) error) (WriteResult, error) {
+	if fn == nil {
+		return WriteResult{}, walrusderr.New(walrusderr.ClassInvalidArgument, "write callback is required")
+	}
+	return r.WithWriteContext(ctx, d, idempotencyKey, func(_ context.Context, conn *sql.Conn) error {
+		return fn(conn)
+	})
+}
+
+// WithWriteContext passes the effective attempt deadline to the SQL callback.
+func (r *Runtime) WithWriteContext(ctx context.Context, d DatabaseDescriptor, idempotencyKey string, fn func(context.Context, *sql.Conn) error) (_ WriteResult, retErr error) {
 	var zero WriteResult
 	if idempotencyKey == "" {
 		return zero, walrusderr.New(walrusderr.ClassInvalidArgument, "idempotency key is required for mutations")
@@ -593,8 +469,11 @@ func (r *Runtime) WithWrite(ctx context.Context, d DatabaseDescriptor, idempoten
 	}
 }
 
-func (r *Runtime) withWriteAttempt(ctx context.Context, db identity.DatabaseID, d DatabaseDescriptor, idempotencyKey string, fn func(*sql.Conn) error) (WriteResult, error) {
+func (r *Runtime) withWriteAttempt(ctx context.Context, db identity.DatabaseID, d DatabaseDescriptor, idempotencyKey string, fn func(context.Context, *sql.Conn) error) (WriteResult, error) {
 	var zero WriteResult
+	if d.Storage.Provider == "s3" && r.localLeases {
+		return zero, walrusderr.New(walrusderr.ClassConfigurationInvalid, "S3 writes require a shared lease store")
+	}
 	entry, err := r.database(d, db)
 	if err != nil {
 		return zero, err
@@ -602,14 +481,12 @@ func (r *Runtime) withWriteAttempt(ctx context.Context, db identity.DatabaseID, 
 	defer r.releaseDatabase(entry)
 	vfs := entry.vfs
 	dbKey := db.String()
-	// 1. Conditionally acquire the lease (spec §7.2).
 	held, err := r.leases.Acquire(ctx, db, d.Storage.RootPrefix)
 	if err != nil {
-		cls := walrusderr.ClassOf(err)
 		r.metrics.Record(dbKey, func(m *observability.Metrics) {
-			if cls == walrusderr.ClassBusy {
+			if walrusderr.ClassOf(err) == walrusderr.ClassBusy {
 				m.LeaseBusyRetries++
-			} else if cls == walrusderr.ClassLeaseConflict {
+			} else if walrusderr.ClassOf(err) == walrusderr.ClassLeaseConflict {
 				m.LeaseCASConflicts++
 			}
 		})
@@ -619,249 +496,200 @@ func (r *Runtime) withWriteAttempt(ctx context.Context, db identity.DatabaseID, 
 		m.LeaseAcquireAttempts++
 		m.LeaseAcquireSucceeded++
 	})
-	// From here, the lease must be resolved: released on success, or left
-	// to expire on failure paths that cannot safely release (spec §8).
-	manifestFiles, hasManifest, err := vfs.ReadManifest(ctx)
-	if err != nil {
-		return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "read manifest", err))
-	}
-	if hasManifest {
-		// A failed manifest PUT leaves a level-0 LTX file that the manifest
-		// does not index. Repair before opening, or a new idempotency key
-		// would build its plan without that committed file.
-		tail, terr := vfs.TailTXID(ctx)
-		if terr != nil {
-			return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "probe replica tail", terr))
-		}
-		if uint64(tail) > litestream.ManifestMaxTXID(manifestFiles) {
-			rebuilt, berr := vfs.BuildManifest(ctx)
-			if berr != nil {
-				return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "rebuild manifest", berr))
-			}
-			if werr := vfs.WriteManifest(ctx, rebuilt); werr != nil {
-				return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "write repaired manifest", werr))
-			}
-			manifestFiles = rebuilt
-		}
-	}
+
 	var session *litestream.Session
-	if hasManifest {
-		session, err = vfs.OpenWriteWithManifest(ctx, db.ID, manifestFiles)
-	} else {
-		session, err = vfs.OpenWrite(ctx, db.ID)
+	var view *replica.View
+	var head replica.Head
+	attemptedPublication := false
+	finish := func() error {
+		_ = session.Close()
+		session = nil
+		err := r.leases.Release(ctx, held)
+		held = nil
+		if err != nil {
+			if walrusderr.ClassOf(err) == walrusderr.ClassLeaseConflict {
+				r.metrics.Record(dbKey, func(m *observability.Metrics) { m.LeaseReleaseConflicts++ })
+			}
+			return err
+		}
+		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.LeaseReleased++ })
+		return nil
 	}
+	defer func() {
+		if session != nil {
+			_ = session.Close()
+		}
+		if !attemptedPublication && view != nil {
+			discardPublication(vfs, head, view.Staged())
+		}
+		if held != nil {
+			if attemptedPublication {
+				r.leases.Abandon(held)
+			} else {
+				releaseLease(r.leases, held)
+			}
+		}
+	}()
+
+	base, manifest, err := publicationBase(ctx, vfs, held)
 	if err != nil {
-		return zero, r.failWithLease(ctx, held, wrapSessionOpenError("open write session", err))
+		return zero, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "resolve committed manifest", err)
 	}
-	// Cleanup uses a non-cancelled context so ROLLBACK runs even when the
-	// request deadline fired mid-transaction.
-	cleanupCtx := context.Background()
-	rollback := func() { _, _ = session.Exec(cleanupCtx, `ROLLBACK`) }
-	// 2. Single SQLite transaction for mutation + idempotency record.
-	// Without this, autocommit commits each statement separately and a
-	// crash between the last statement and the idempotency INSERT leaves
-	// the mutation durable-but-unrecorded (retry duplicates). Callbacks
-	// must not manage transactions themselves.
+	attemptID := held.LeaseID()
+	view = vfs.View(manifest, attemptID)
+	session, err = vfs.OpenWriteSnapshot(ctx, db.ID, view)
+	if err != nil {
+		return zero, wrapSessionOpenError("open write session", err)
+	}
 	if _, err := session.Exec(ctx, `BEGIN IMMEDIATE`); err != nil {
-		session.Close()
-		return zero, r.failWithLease(ctx, held, walrusderr.Wrap(classifySQLError(err), "begin write transaction", err))
+		return zero, walrusderr.Wrap(classifySQLError(err), "begin write transaction", err)
 	}
-	var result WriteResult
-	// Idempotency check (spec §8): a retry with the same key returns the
-	// prior result instead of repeating the operation.
+	inTransaction := true
+	defer func() {
+		if inTransaction && session != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), leaseCleanupTimeout)
+			defer cancel()
+			_, _ = session.Exec(ctx, `ROLLBACK`)
+		}
+	}()
+
 	var existingTXID string
 	if err := session.Run(ctx, func(conn *sql.Conn) error {
 		var err error
 		existingTXID, err = lookupIdempotent(ctx, conn, idempotencyKey)
 		return err
 	}); err != nil {
-		rollback()
-		session.Close()
-		return zero, r.failWithLease(ctx, held, err)
-	} else if existingTXID != "" {
-		rollback()
-		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.IdempotencyDedupeHits++ })
-		session.Close()
-		// The transaction committed on an earlier attempt but the manifest
-		// update may not have. Repair it before acknowledging the retry.
-		if hasManifest {
-			if tx, perr := strconv.ParseUint(existingTXID, 16, 64); perr == nil {
-				current, ok, rerr := vfs.ReadManifest(ctx)
-				if rerr != nil {
-					return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "read manifest", rerr))
-				}
-				if !ok || !litestream.ManifestCovers(current, tx) {
-					files, berr := vfs.BuildManifest(ctx)
-					if berr != nil {
-						return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "repair manifest", berr))
-					}
-					if werr := vfs.WriteManifest(ctx, files); werr != nil {
-						return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassRemoteUnavailable, "write repaired manifest", werr))
-					}
-				}
-			}
+		return zero, err
+	}
+	if existingTXID != "" {
+		if _, err := session.Exec(ctx, `ROLLBACK`); err != nil {
+			return zero, walrusderr.Wrap(classifySQLError(err), "rollback deduplicated transaction", err)
 		}
-		if err := r.leases.Release(ctx, held); err != nil {
+		inTransaction = false
+		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.IdempotencyDedupeHits++ })
+		if err := finish(); err != nil {
 			return zero, err
 		}
 		return WriteResult{TXID: existingTXID, Deduplicated: true}, nil
 	}
-	// 3. Run the mutation inside the open transaction. Write mode is
-	// enabled by OpenWrite on the same connection/VFS instance. This
-	// session performs exactly one write transaction followed by one
-	// flush, so the flushed TXID is the last synced TXID plus one.
-	if err := session.Run(ctx, fn); err != nil {
-		rollback()
+
+	if err := session.Run(ctx, func(conn *sql.Conn) error { return runMutation(ctx, conn, fn) }); err != nil {
 		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.WriteTransactionFailures++ })
-		session.Close()
-		if isNestedTxError(err) {
-			return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassInvalidArgument, "write callback must not manage transactions (no BEGIN/COMMIT inside fn)", err))
-		}
-		return zero, r.failWithLease(ctx, held, walrusderr.Wrap(classifySQLError(err), "transaction failed", err))
+		return zero, walrusderr.Wrap(classifySQLError(err), "transaction failed", err)
 	}
 	r.metrics.Record(dbKey, func(m *observability.Metrics) { m.WriteTransactions++ })
-	// A callback that outlived its attempt deadline must not commit: the
-	// request budget bounds each attempt (spec §8), the caller has stopped
-	// waiting, and sqlite's context interruption is not deterministic for
-	// callbacks that ignore ctx. This check is the deterministic backstop.
-	if ctx.Err() != nil {
-		rollback()
-		session.Close()
-		return zero, r.failWithLease(ctx, held, walrusderr.Wrap(walrusderr.ClassBusy, "write attempt exceeded its deadline; transaction rolled back, retry with the same idempotency key", ctx.Err()))
+	if err := ctx.Err(); err != nil {
+		return zero, walrusderr.Wrap(walrusderr.ClassBusy, "write attempt exceeded its deadline; transaction rolled back", err)
 	}
 	nextTXID, err := session.NextTXID()
 	if err != nil {
-		rollback()
-		session.Close()
-		return zero, r.failWithLease(ctx, held, walrusderr.Wrap(classifySQLError(err), "compute next txid", err))
+		return zero, walrusderr.Wrap(classifySQLError(err), "compute next TXID", err)
 	}
 	if err := session.Run(ctx, func(conn *sql.Conn) error {
 		return recordIdempotent(ctx, conn, idempotencyKey, nextTXID)
 	}); err != nil {
-		rollback()
-		session.Close()
-		return zero, r.failWithLease(ctx, held, err)
+		return zero, err
 	}
-	// Lease-expiry guard: if we already ran past expires_at (minus skew),
-	// a successor may own the lease. Flushing now would fork the LTX
-	// chain. Roll back, discard, leave the lease to expire — never flush
-	// or release on a stale token.
 	if r.leaseStale(held) {
-		rollback()
-		session.Close()
-		r.leases.Abandon(held)
-		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.LeaseReleaseConflicts++ })
-		return zero, walrusderr.New(walrusderr.ClassLeaseConflict, "lease expired before flush; transaction rolled back, retry with the same idempotency key")
+		return zero, walrusderr.New(walrusderr.ClassLeaseConflict, "lease expired before flush")
 	}
 	if _, err := session.Exec(ctx, `COMMIT`); err != nil {
-		rollback()
-		session.Close()
-		// COMMIT may have partially reached storage: ambiguous like a
-		// flush failure — never ack, leave lease to expire.
-		return zero, r.flushFailure(ctx, held, walrusderr.Wrap(walrusderr.ClassFlushFailed, "commit not confirmed", err))
+		return zero, walrusderr.Wrap(walrusderr.ClassFlushFailed, "commit not confirmed", err)
 	}
-	// 4. Disable write mode = the mandatory synchronous flush barrier.
+	inTransaction = false
+
 	flushStart := time.Now()
-	if err := session.DisableWrite(); err != nil {
+	if err := session.DisableWrite(ctx); err != nil {
+		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.FlushFailures++ })
+		return zero, walrusderr.Wrap(walrusderr.ClassFlushFailed, "stage LTX flush", err)
+	}
+	txid, err := session.TXID()
+	if err != nil {
+		return zero, walrusderr.Wrap(walrusderr.ClassFlushFailed, "read TXID after flush", err)
+	}
+	if txid != nextTXID {
+		return zero, walrusderr.New(walrusderr.ClassFlushFailed, fmt.Sprintf("flushed TXID %s does not match recorded TXID %s", txid, nextTXID))
+	}
+	head, err = replica.NextHead(base, attemptID)
+	if err != nil {
+		return zero, walrusderr.Wrap(walrusderr.ClassFlushFailed, "allocate manifest generation", err)
+	}
+	manifest.Files = append(manifest.Files, view.Staged()...)
+	attemptedPublication, err = r.publish(ctx, vfs, held, head, manifest)
+	if err != nil {
 		r.metrics.Record(dbKey, func(m *observability.Metrics) {
-			if walrusderr.ClassOf(err) == walrusderr.ClassConflict {
-				m.FlushConflictErrors++
-			}
 			m.FlushFailures++
-			m.IdempotencyAmbiguousOutcomes++
+			if attemptedPublication {
+				m.IdempotencyAmbiguousOutcomes++
+			}
 		})
-		session.Close()
-		// SQL may be locally committed but remote flush was not confirmed:
-		// never acknowledge, never release (caller retries with the same
-		// idempotency key; lease is left to expire).
-		return zero, r.flushFailure(ctx, held, err)
+		return zero, err
 	}
 	r.metrics.Record(dbKey, func(m *observability.Metrics) {
 		m.FlushSuccesses++
 		m.FlushDurationMicros += uint64(time.Since(flushStart).Microseconds())
 	})
-	// Renewal keeps the fence alive across the flush, but if the store
-	// became unreachable or a successor appeared mid-upload, the chain may
-	// be forked: never acknowledge, never release. The caller retries with
-	// the same idempotency key and dedupe resolves the ambiguity.
-	if r.leaseStale(held) {
-		session.Close()
-		r.leases.Abandon(held)
-		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.IdempotencyAmbiguousOutcomes++ })
-		return zero, walrusderr.New(walrusderr.ClassFlushFailed, "lease lost during flush; write not acknowledged, retry with the same idempotency key")
-	}
-	txid, txidErr := session.TXID()
-	if txidErr != nil {
-		session.Close()
-		r.leases.Abandon(held)
-		return zero, walrusderr.Wrap(walrusderr.ClassFlushFailed, "read txid after flush", txidErr)
-	}
-	if txid != nextTXID {
-		session.Close()
-		r.leases.Abandon(held)
-		return zero, walrusderr.New(walrusderr.ClassFlushFailed,
-			fmt.Sprintf("flushed txid %s does not match recorded txid %s", txid, nextTXID))
-	}
-	result.TXID = txid
-	// 4b. Persist the durable file index before acknowledging. With a
-	// manifest present this is the commit record for the new LTX file; a
-	// failure is not acknowledged. A legacy replica gets a one-time manifest
-	// (built from a listing) so subsequent opens avoid level listings.
-	var compactionFiles []*ltx.FileInfo
-	if hasManifest {
-		files := session.ManifestFiles()
-		if files == nil {
-			files = manifestFiles
-		}
-		if err := vfs.WriteManifest(ctx, files); err != nil {
-			session.Close()
-			return zero, r.flushFailure(ctx, held, walrusderr.Wrap(walrusderr.ClassFlushFailed, "manifest update not confirmed", err))
-		}
-		compactionFiles = files
-	} else if files, berr := vfs.BuildManifest(ctx); berr == nil {
-		if werr := vfs.WriteManifest(ctx, files); werr != nil {
-			r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
-		} else {
-			compactionFiles = files
-		}
-	}
-	// A cached read session may still hold the pre-write index. Drop it so
-	// the next read opens at the flushed remote state.
-	r.reads.Evict(vfs.Key)
-	// Close before releasing the lease. The next writer can acquire
-	// immediately after Release and reuses this database's write VFS; its
-	// buffer root and captured file entries must be cleaned before that
-	// happens. Closing while the lease is still held costs only local
-	// cleanup, not a remote round trip.
-	session.Close()
-	// 5. Conditionally release the lease.
-	if err := r.leases.Release(ctx, held); err != nil {
-		if walrusderr.ClassOf(err) == walrusderr.ClassLeaseConflict {
-			r.metrics.Record(dbKey, func(m *observability.Metrics) { m.LeaseReleaseConflicts++ })
-		}
+	// A generation bump invalidates local sessions without waiting for a
+	// reader to finish while the distributed lease is still held.
+	entry.readEpoch.Add(1)
+	if err := finish(); err != nil {
 		return zero, err
 	}
-	r.metrics.Record(dbKey, func(m *observability.Metrics) { m.LeaseReleased++ })
-	// Compaction runs outside the request and outside the write lease. The
-	// trigger is the durable manifest just written, not a resident-entry
-	// counter: a database evicted from the LRU between writes must still
-	// compact once any level crosses the threshold. A dropped enqueue is
-	// harmless because the next write re-checks the same manifest state.
-	r.enqueueCompaction(d, db, entry.key, compactionFiles)
-	return result, nil
+	r.enqueueCompaction(d, db, entry.key, manifest)
+	return WriteResult{TXID: txid}, nil
 }
 
-// enqueueCompaction schedules one best-effort pass when the durable manifest
-// shows a level over the threshold. The queue is bounded and lossy: the next
-// write re-checks the manifest, so a full queue never blocks a request.
-// compactPending keeps at most one queued or running pass per database, so a
-// chain that stays over threshold cannot flood the queue with duplicates.
-func (r *Runtime) enqueueCompaction(d DatabaseDescriptor, db identity.DatabaseID, dbKey string, files []*ltx.FileInfo) {
+func runMutation(ctx context.Context, conn *sql.Conn, fn func(context.Context, *sql.Conn) error) error {
+	if err := conn.Raw(func(driverConn any) error {
+		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(func(op int, name, value, _ string) int {
+			switch op {
+			case sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT, sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH:
+				return sqlite3.SQLITE_DENY
+			case sqlite3.SQLITE_PRAGMA:
+				name = strings.ToLower(name)
+				if value != "" && (name == "locking_mode" || strings.HasPrefix(name, "litestream_")) {
+					return sqlite3.SQLITE_DENY
+				}
+			}
+			return sqlite3.SQLITE_OK
+		})
+		return nil
+	}); err != nil {
+		return err
+	}
+	defer conn.Raw(func(driverConn any) error {
+		driverConn.(*sqlite3.SQLiteConn).RegisterAuthorizer(nil)
+		return nil
+	})
+	if err := fn(ctx, conn); err != nil {
+		return err
+	}
+	return conn.Raw(func(driverConn any) error {
+		if driverConn.(*sqlite3.SQLiteConn).AutoCommit() {
+			return walrusderr.New(walrusderr.ClassInvalidArgument, "write callback ended the runtime transaction")
+		}
+		return nil
+	})
+}
+
+// The next write re-checks a full queue. Only one job per replica is pending
+// at once, even if its manifest is still above the threshold.
+func (r *Runtime) enqueueCompaction(d DatabaseDescriptor, db identity.DatabaseID, dbKey string, manifest *replica.Manifest) {
 	if r.compactCh == nil || !r.cfg.Compaction.Enabled {
 		return
 	}
-	if !litestream.ManifestNeedsCompaction(files, r.cfg.Compaction.Threshold) {
-		return
+	if !litestream.ManifestNeedsCompaction(manifest.Files, r.cfg.Compaction.Threshold) {
+		cutoff := r.retirementCutoff()
+		due := false
+		for _, f := range manifest.Retired {
+			if !f.At.IsZero() && !f.At.After(cutoff) {
+				due = true
+				break
+			}
+		}
+		if !due {
+			return
+		}
 	}
 	if _, loaded := r.compactPending.LoadOrStore(dbKey, struct{}{}); loaded {
 		return
@@ -888,11 +716,10 @@ func (r *Runtime) compactionLoop(ctx context.Context) {
 	}
 }
 
-// runCompaction merges the manifest's files and updates the manifest under
-// the write lease. Sources are left in place until they age past retention,
-// so a read that started on the previous manifest can still finish; a later
-// pass garbage-collects anything superseded.
+// runCompaction stages merges outside the write lease. Publication and
+// retired-file selection use the same fence as normal writes.
 func (r *Runtime) runCompaction(parent context.Context, job compactionJob) {
+	defer r.compactPending.Delete(job.key)
 	timeout := r.cfg.Compaction.Timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -900,74 +727,99 @@ func (r *Runtime) runCompaction(parent context.Context, job compactionJob) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	dbKey := job.id.String()
-	pendingKey := job.key
-	if pendingKey == "" {
-		pendingKey = dbKey
-	}
-	// Clear the dedup marker only after the pass finishes, so a write that
-	// observes the same over-threshold manifest cannot enqueue a duplicate
-	// while this pass is still running.
-	defer r.compactPending.Delete(pendingKey)
-
 	entry, err := r.database(job.descriptor, job.id)
 	if err != nil {
 		return
 	}
 	defer r.releaseDatabase(entry)
-
-	files, ok, err := entry.vfs.ReadManifest(ctx)
-	if err != nil || !ok || len(files) == 0 {
-		return
-	}
+	vfs := entry.vfs
 	key := job.id.LeaseKey(job.descriptor.Storage.RootPrefix) + ":compact"
-	held, err := r.compactionLeases.AcquireKey(ctx, job.id, key)
+	compactHeld, err := r.compactionLeases.AcquireKey(ctx, job.id, key)
 	if err != nil {
 		return
 	}
-	defer r.compactionLeases.Release(context.Background(), held)
+	defer releaseLease(r.compactionLeases, compactHeld)
 
-	_, merged, sources, err := entry.vfs.CompactManifest(ctx, files, r.cfg.Compaction.Threshold, r.cfg.Compaction.Retention)
+	_, manifest, err := replica.LoadLatest(ctx, vfs.Objects)
+	if err != nil || manifest == nil {
+		return
+	}
+	view := vfs.View(manifest, compactHeld.LeaseID())
+	var next replica.Head
+	attemptedPublication := false
+	defer func() {
+		if !attemptedPublication {
+			discardPublication(vfs, next, view.Staged())
+		}
+	}()
+	dbKey := job.id.String()
+	added, removed, intermediate, err := litestream.CompactSnapshot(ctx, view, manifest.Files, r.cfg.Compaction.Threshold)
 	if err != nil {
 		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
 		return
 	}
-	if len(merged) == 0 {
+	discardPublication(vfs, replica.Head{}, intermediate)
+	if len(added) == 0 && len(manifest.Retired) == 0 {
 		return
 	}
 
-	// Re-read the manifest under the write lease so concurrent writes are not
-	// dropped, then apply only this pass's merge delta.
 	writeHeld, err := r.leases.Acquire(ctx, job.id, job.descriptor.Storage.RootPrefix)
 	if err != nil {
 		return
 	}
-	base, baseOK, readErr := entry.vfs.ReadManifest(ctx)
-	if readErr != nil {
-		_ = r.leases.Release(context.Background(), writeHeld)
-		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
-		return
-	}
-	if !baseOK {
-		base = files
-	}
-	final := litestream.ApplyManifestDelta(base, merged, sources)
-	writeErr := entry.vfs.WriteManifest(ctx, final)
-	_ = r.leases.Release(context.Background(), writeHeld)
-	if writeErr != nil {
-		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
-		return
-	}
+	published := false
+	defer func() {
+		if attemptedPublication && !published {
+			r.leases.Abandon(writeHeld)
+		} else {
+			releaseLease(r.leases, writeHeld)
+		}
+	}()
 
-	// The manifest no longer references the sources; delete the old ones.
-	_ = entry.vfs.DeleteFiles(ctx, sources, r.cfg.Compaction.Retention)
-	r.metrics.Record(dbKey, func(m *observability.Metrics) {
-		m.Compactions++
-		m.CompactedLevels += uint64(len(merged))
-	})
-	if r.compactPasses.Add(1)%16 == 0 {
-		_ = entry.vfs.GC(ctx, r.cfg.Compaction.Retention)
+	head, base, err := publicationBase(ctx, vfs, writeHeld)
+	if err != nil {
+		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
+		return
 	}
+	// Readers may have opened this snapshot immediately before supersession.
+	// Do not collect its files while such a request can still be running.
+	cutoff := r.retirementCutoff()
+	before := len(base.Retired)
+	if err := vfs.CollectRetired(ctx, base, cutoff); err != nil {
+		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
+	}
+	if !litestream.ApplyCompaction(base, added, removed) || (len(added) == 0 && len(base.Retired) == before) {
+		// Run head cleanup even when no further collection is needed.
+		if r.compactPasses.Add(1)%16 == 0 {
+			_ = replica.PruneHeads(ctx, vfs.Objects, head, cutoff)
+		}
+		return
+	}
+	next, err = replica.NextHead(head, writeHeld.LeaseID())
+	if err != nil {
+		return
+	}
+	attemptedPublication, err = r.publish(ctx, vfs, writeHeld, next, base)
+	if err != nil {
+		r.metrics.Record(dbKey, func(m *observability.Metrics) { m.CompactionFailures++ })
+		return
+	}
+	published = true
+	entry.readEpoch.Add(1)
+	if len(added) > 0 {
+		r.metrics.Record(dbKey, func(m *observability.Metrics) {
+			m.Compactions++
+			m.CompactedLevels += uint64(len(added))
+		})
+	}
+	if r.compactPasses.Add(1)%16 == 0 {
+		_ = replica.PruneHeads(ctx, vfs.Objects, next, cutoff)
+	}
+}
+
+func (r *Runtime) retirementCutoff() time.Time {
+	retention := max(r.cfg.Compaction.Retention, r.cfg.RequestTimeout+readRefreshInterval+r.cfg.ClockSkew())
+	return time.Now().Add(-retention)
 }
 
 // leaseStale reports whether the held lease already ran past its expiry
@@ -978,37 +830,4 @@ func (r *Runtime) leaseStale(held *lease.Held) bool {
 		return true
 	}
 	return !time.Now().Before(held.ExpiresAt().Add(-r.cfg.Lease.ClockSkewAllowance))
-}
-
-// isNestedTxError detects callbacks that issued their own BEGIN/SAVEPOINT.
-// It matches SQLite's own errmsg strings, which are stable across versions.
-func isNestedTxError(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "cannot start a transaction within a transaction") ||
-		strings.Contains(s, "already in a transaction") ||
-		strings.Contains(s, "cannot commit - no transaction is active")
-}
-
-// failWithLease discards the write session and releases the lease when no
-// writes reached the VFS (open failed before write mode did real work).
-// Release runs on a non-cancellable context: it is cleanup, and a caller
-// whose deadline just fired must not leak the lease window.
-func (r *Runtime) failWithLease(ctx context.Context, held *lease.Held, cause error) error {
-	_ = r.leases.Release(context.WithoutCancel(ctx), held) // best-effort; conflicts surface to caller
-	return cause
-}
-
-// flushFailure maps a failed flush barrier to DB_FLUSH_FAILED and leaves the
-// lease to expire (spec §12: "Flush fails" row). Renewal is stopped, but
-// the record is never released: an unconfirmed flush may still land, and a
-// released lease would invite a successor into a possibly forked chain.
-func (r *Runtime) flushFailure(_ context.Context, held *lease.Held, cause error) error {
-	r.leases.Abandon(held)
-	if walrusderr.ClassOf(cause) == walrusderr.ClassConflict {
-		return walrusderr.Wrap(walrusderr.ClassConflict, "litestream writer conflict during flush", cause)
-	}
-	return walrusderr.Wrap(walrusderr.ClassFlushFailed, "remote LTX flush not confirmed", cause)
 }

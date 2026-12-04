@@ -30,8 +30,8 @@ func TestRedisStoreConformance(t *testing.T) {
 	RunStoreConformance(t, func(t *testing.T) lease.Store { return redisStore(t) })
 }
 
-// Two managers sharing one Redis instance serialize: the second acquires
-// only after the first releases, with epoch monotonicity across the handoff.
+// Two managers sharing Redis serialize and carry the selected head and epoch
+// across the handoff.
 func TestRedisCrossManagerHandoff(t *testing.T) {
 	s := redisStore(t)
 	ctx := context.Background()
@@ -44,6 +44,9 @@ func TestRedisCrossManagerHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquire 1: %v", err)
 	}
+	if err := m1.Publish(ctx, held, "manifest-a"); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
 	m2 := lease.NewManager(s, "api-2", lease.DefaultConfig(), nil)
 	done := make(chan struct{})
 	go func() {
@@ -55,6 +58,9 @@ func TestRedisCrossManagerHandoff(t *testing.T) {
 		}
 		if h2.Epoch() != held.Epoch()+1 {
 			t.Errorf("epoch = %d, want %d", h2.Epoch(), held.Epoch()+1)
+		}
+		if got := h2.Head(); got != "manifest-a" {
+			t.Errorf("head = %q, want manifest-a", got)
 		}
 		if err := m2.Release(ctx, h2); err != nil {
 			t.Errorf("release 2: %v", err)

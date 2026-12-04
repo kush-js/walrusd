@@ -49,13 +49,10 @@ separate lease, separate replica chain. Bucket names, prefixes, and
 credentials are issued by the control plane — **never accept them from end
 users** (spec §11).
 
-Writes produce one LTX file per transaction. A background worker compacts the
-chain into higher levels (L0 through L8) and deletes source files that higher
-levels fully cover, so the object count grows with the logarithm of write
-volume, not with the transaction count. Each database gets a durable
-`replica/manifest.json` written after every flush, so opening one is a single
-manifest GET instead of a probe plus ten level listings; no bucket lifecycle
-policy is required or consulted.
+Each write stages an immutable LTX segment. A Redis/Valkey CAS selects its
+manifest before the runtime publishes a marker. Opens use the latest
+marker and manifest instead of listing the whole LTX chain. Compaction
+deletes explicitly retired segments only after the reader grace period.
 
 ---
 
@@ -433,9 +430,9 @@ Rules the runtime enforces:
   SQLite failures (constraint violations, read-only databases) surface once
   as `DB_INVALID_ARGUMENT` / `DB_CONFIGURATION_INVALID` and are never
   retried.
-- On return, the flush is confirmed and the lease released. `res.TXID` is
-  the remote transaction ID — hand it to subsequent reads if you need
-  explicit read-after-write reasoning (spec §9).
+- On return, the manifest is published and the lease released. Pass
+  `res.TXID` to `WithReadAt` for read-after-write across runtimes. Node/Bun
+  reads use `minTxid`; C read requests use `min_txid`.
 - `WithWrite` automatically retries `DB_BUSY`, `DB_LEASE_CONFLICT`,
   `DB_FLUSH_FAILED`, `DB_REMOTE_UNAVAILABLE`, and `DB_CONFLICT` with the
   same idempotency key. The default retry schedule is ten 1s delays followed
@@ -730,12 +727,11 @@ Unlike the old per-process counter, the trigger is evaluated after every
 successful write from the durable manifest, so evicting the database from the
 resident LRU does not reset it. `compaction_interval` is retained for
 configuration compatibility and no longer controls the trigger. A pass runs
-under a separate compaction lease outside the write lease, so a slow merge
-never extends a write. The manifest is updated under the write lease before
-merged sources are deleted, and those sources are removed only after
-`compaction_retention_ms`, so a read that planned on them can finish. A
-compaction pass is bounded by `compaction_timeout_ms`; a failure is recorded in
-metrics and never fails the write that triggered it.
+under a separate compaction lease outside the write lease. The worker
+publishes the new manifest under the write lease. It measures retention
+from the manifest publication that retired the segments, with a
+minimum long enough for bounded in-flight reads to finish. A pass is
+bounded by `compaction_timeout_ms`; its failure does not fail the write.
 
 `max_temp_write_buffer` caps per-process temporary write-buffer bytes, and a
 value at or below 0 disables the cap. `max_read_result_bytes` caps the JSON
@@ -833,9 +829,8 @@ access re-opens and re-fetches pages on demand.
   retried by clients with their original idempotency keys.
 - Expired-lease takeover is automatic: a crashed writer's lease expires
   after `Duration` (+ skew), then another instance CAS-acquires it.
-- Run Redis/Valkey with persistence (AOF): a restart that wipes lease keys
-  lets a new owner create while a stale holder still believes it owns the
-  lease (spec §7.1).
-- Version gates: match `api_version` (envelope) and `core_version`
-  (`walrusd_runtime_version`) across rolling deploys; keep a rollback plan
-  (spec §16).
+- Run Redis/Valkey with durable writes and no key eviction. Do not fail
+  over to a replica that can lose accepted publications.
+- Stop all old writers before upgrading to fenced publication. The first
+  write migrates a legacy replica. Do not roll back to older runtimes once
+  migrated; they cannot read post-migration writes.

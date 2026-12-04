@@ -60,6 +60,7 @@ type ReadRequest struct {
 	SQL         string         `json:"sql"`
 	Params      []any          `json:"params,omitempty"`
 	Consistency string         `json:"consistency,omitempty"` // remote_committed (default)
+	MinTXID     string         `json:"min_txid,omitempty"`
 }
 
 type descriptorJSON struct {
@@ -109,9 +110,9 @@ func (a *Adapter) WithWriteBytes(ctx handledCtx, req []byte) ([]byte, error) {
 	defer cancel()
 
 	d := ddescriptor(r.Descriptor)
-	res, err := a.rt.WithWrite(cctx, d, r.IdempotencyKey, func(conn *sql.Conn) error {
+	res, err := a.rt.WithWriteContext(cctx, d, r.IdempotencyKey, func(ctx context.Context, conn *sql.Conn) error {
 		for i, st := range r.Statements {
-			if _, err := conn.ExecContext(cctx, st.SQL, bindParams(st.Params)...); err != nil {
+			if _, err := conn.ExecContext(ctx, st.SQL, bindParams(st.Params)...); err != nil {
 				sum := sha256.Sum256([]byte(st.SQL))
 				return fmt.Errorf("statement %d (sql sha256:%x): %w", i, sum[:8], err)
 			}
@@ -134,8 +135,8 @@ func (a *Adapter) WithReadBytes(ctx handledCtx, req []byte) ([]byte, error) {
 
 	d := ddescriptor(r.Descriptor)
 	var res ReadResult
-	err := a.rt.WithRead(cctx, d, func(conn *sql.Conn) error {
-		rows, err := conn.QueryContext(cctx, r.SQL, bindParams(r.Params)...)
+	err := a.rt.WithReadAt(cctx, d, r.MinTXID, func(ctx context.Context, conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, r.SQL, bindParams(r.Params)...)
 		if err != nil {
 			return err
 		}
@@ -144,19 +145,23 @@ func (a *Adapter) WithReadBytes(ctx handledCtx, req []byte) ([]byte, error) {
 		if err != nil {
 			return err
 		}
-		keys := uniqueColumnKeys(cols)
 		res.Columns = cols
+		if !rows.Next() {
+			return rows.Err()
+		}
+
+		keys := uniqueColumnKeys(cols)
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		row := make(map[string]any, len(cols))
 		var total int
-		for rows.Next() {
-			vals := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range vals {
-				ptrs[i] = &vals[i]
-			}
+		for {
 			if err := rows.Scan(ptrs...); err != nil {
 				return err
 			}
-			row := make(map[string]any, len(cols))
 			for i := range cols {
 				row[keys[i]] = normalize(vals[i])
 			}
@@ -172,9 +177,10 @@ func (a *Adapter) WithReadBytes(ctx handledCtx, req []byte) ([]byte, error) {
 					fmt.Sprintf("read result exceeds %d bytes", a.maxReadResultBytes))
 			}
 			res.Rows = append(res.Rows, b)
+			if !rows.Next() {
+				return rows.Err()
+			}
 		}
-
-		return rows.Err()
 	})
 	if err != nil {
 		return nil, err

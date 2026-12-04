@@ -4,15 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/superfly/ltx"
 
 	"walrusd/lease"
 	"walrusd/litestream"
 	"walrusd/observability"
+	"walrusd/replica"
 	"walrusd/runtime"
 )
 
@@ -71,18 +69,21 @@ func TestCompactionBoundsReplicaChain(t *testing.T) {
 
 	// Every flush writes one LTX file; compaction must keep the manifest well
 	// below the number of writes. Compaction is asynchronous, so wait for it.
-	manifestPath := filepath.Join(root, "orgs/o1/users/u1/replica/manifest.json")
+	store := openManifestTestStore(t, replicaFileRoot(t, desc))
 	deadline := time.Now().Add(10 * time.Second)
-	var manifestFiles []*ltx.FileInfo
+	var manifest *replica.Manifest
 	for {
-		manifestFiles = readManifest(t, manifestPath)
-		if len(manifestFiles) <= 8 || time.Now().After(deadline) {
+		manifest = readManifest(t, ctx, store)
+		if len(manifest.Files) <= 8 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if len(manifestFiles) > 8 {
-		t.Fatalf("manifest holds %d LTX entries after %d writes, want the chain bounded", len(manifestFiles), writes)
+	if len(manifest.Files) > 8 {
+		t.Fatalf("manifest holds %d LTX entries after %d writes, want the chain bounded", len(manifest.Files), writes)
+	}
+	if got := manifest.MaxTXID(); got != writes+1 {
+		t.Fatalf("manifest max TXID = %d, want %d", got, writes+1)
 	}
 
 	// Compaction must not lose data: every row is still readable from a
@@ -149,8 +150,8 @@ func TestCompactionMergesPreexistingChain(t *testing.T) {
 			return err
 		})
 	}
-	manifestPath := filepath.Join(root, "orgs/o1/users/u1/replica/manifest.json")
-	before := len(readManifest(t, manifestPath))
+	store := openManifestTestStore(t, replicaFileRoot(t, desc))
+	before := len(readManifest(t, ctx, store).Files)
 	if before < writes {
 		t.Fatalf("expected a long chain before compaction, got %d manifest entries", before)
 	}
@@ -176,7 +177,7 @@ func TestCompactionMergesPreexistingChain(t *testing.T) {
 	var after int
 	for {
 		total = on.MetricsTotal()
-		after = len(readManifest(t, manifestPath))
+		after = len(readManifest(t, ctx, store).Files)
 		if total.Compactions > 0 && after < before {
 			break
 		}
@@ -274,10 +275,10 @@ func TestCompactionSurvivesVFSEviction(t *testing.T) {
 		}
 	}
 
-	manifestPath := filepath.Join(root, "orgs/o1/users/evicted/replica/manifest.json")
+	store := openManifestTestStore(t, replicaFileRoot(t, a))
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		counts := manifestLevelCounts(readManifest(t, manifestPath))
+		counts := manifestLevelCounts(readManifest(t, ctx, store).Files)
 		bounded := true
 		for level := 0; level < 8; level++ {
 			if counts[level] > cfg.Compaction.Threshold {
@@ -305,7 +306,7 @@ func TestCompactionSurvivesVFSEviction(t *testing.T) {
 	}
 }
 
-func manifestLevelCounts(files []*ltx.FileInfo) map[int]int {
+func manifestLevelCounts(files []replica.File) map[int]int {
 	counts := make(map[int]int)
 	for _, f := range files {
 		counts[f.Level]++

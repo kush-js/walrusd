@@ -147,6 +147,7 @@ interface S3Env {
   access_key_id: string;
   secret_access_key: string;
   root_prefix: string;
+  redisAddress: string;
 }
 
 const s3env = (): S3Env | null => {
@@ -154,8 +155,9 @@ const s3env = (): S3Env | null => {
   const bucket = process.env.WALRUSD_TEST_S3_BUCKET;
   const access_key_id = process.env.WALRUSD_TEST_S3_ACCESS_KEY_ID;
   const secret_access_key = process.env.WALRUSD_TEST_S3_SECRET_ACCESS_KEY;
-  if (!endpoint || !bucket || !access_key_id || !secret_access_key) return null;
-  return { endpoint, bucket, access_key_id, secret_access_key, root_prefix: S3_ROOT_PREFIX };
+  const redisAddress = process.env.WALRUSD_TEST_REDIS_ADDR;
+  if (!endpoint || !bucket || !access_key_id || !secret_access_key || !redisAddress) return null;
+  return { endpoint, bucket, access_key_id, secret_access_key, root_prefix: S3_ROOT_PREFIX, redisAddress };
 };
 
 const s3Descriptor = (s3: S3Env, databaseID: string): DatabaseDescriptor => ({
@@ -178,10 +180,10 @@ const s3Descriptor = (s3: S3Env, databaseID: string): DatabaseDescriptor => ({
 test("live R2 write/flush/read-back", async () => {
   const s3 = s3env();
   if (!s3) {
-    console.log("WALRUSD_TEST_S3_* not set; skipping live R2 test");
+    console.log("WALRUSD_TEST_S3_* or WALRUSD_TEST_REDIS_ADDR not set; skipping live R2 test");
     return;
   }
-  const db = new WalrusdDatabase({ owner: "bun-live" });
+  const db = new WalrusdDatabase({ owner: "bun-live", redisAddress: s3.redisAddress });
   const d = s3Descriptor(s3, `users/live_${Date.now()}`);
   const res = await db.write({
     database: d,
@@ -243,10 +245,10 @@ test("native read mode through attached VFS", async () => {
 test("live R2 native VFS read", async () => {
   const s3 = s3env();
   if (!s3) {
-    console.log("WALRUSD_TEST_S3_* not set; skipping live native read test");
+    console.log("WALRUSD_TEST_S3_* or WALRUSD_TEST_REDIS_ADDR not set; skipping live native read test");
     return;
   }
-  const db = new WalrusdDatabase({ owner: "bun-native-live" });
+  const db = new WalrusdDatabase({ owner: "bun-native-live", redisAddress: s3.redisAddress });
   const d = s3Descriptor(s3, `users/native_live_${Date.now()}`);
   const res = await db.write({
     database: d,

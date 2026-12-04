@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- **Upgrade:** Stop all old writers before upgrading. The first write migrates a legacy replica; old runtimes cannot read data written after migration. Use a shared Redis/Valkey lease store that preserves accepted writes across restarts and failover.
+- **Fenced publication:** A lost lease cannot replace committed LTX segments. Retries with the same idempotency key recover a selected commit whose marker was not published. Compaction only deletes explicitly retired files after a reader grace period.
+- **Read-after-write:** Pass a write's `txid` as `minTxid` to a later Node/Bun read, or use `WithReadAt` in Go. Cached reads refresh across runtimes without delaying write acknowledgment.
+- **Runtime limits:** Request deadlines cover SQL and replica I/O. Write batches cannot end the runtime transaction. Native overload returns `DB_NATIVE_OVERLOADED` without unbounded thread creation, and replica reads request only the needed byte ranges.
+- The Linux prebuilds include the loadable SQLite VFS extension for both supported architectures.
+
 ## 0.6.1
 
 - **Compaction survives VFS eviction.** The trigger is now the durable manifest written after each successful mutation, not an in-memory write counter tied to the resident database entry. A sparse tenant evicted between writes can no longer grow an unbounded L0 chain. The compaction pass also checks every compactable level instead of stopping at the first level below threshold, so a busy higher level still merges.

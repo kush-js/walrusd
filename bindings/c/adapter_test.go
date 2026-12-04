@@ -9,6 +9,7 @@ import (
 
 	"walrusd/lease"
 	"walrusd/runtime"
+	"walrusd/walrusderr"
 )
 
 // newTestAdapter builds an adapter over an in-memory lease store and memory
@@ -86,6 +87,49 @@ func TestAdapterBlobAndBigIntRoundTrip(t *testing.T) {
 	}
 	if got := row["b"]; got != "aGVsbG8=" {
 		t.Fatalf("b = %v, want base64 aGVsbG8=", got)
+	}
+}
+
+func TestAdapterReadMinimumTXID(t *testing.T) {
+	a := newTestAdapter(t, 0)
+	d := testDescriptor(t)
+	ctx := handledCtx{DeadlineMs: time.Now().Add(5 * time.Second).UnixMilli()}
+	write := fmt.Sprintf(`{"descriptor": %s, "idempotency_key": "seed", "statements": [
+		{"sql": "CREATE TABLE t (v INTEGER)"}, {"sql": "INSERT INTO t VALUES (7), (42)"}
+	]}`, d)
+	out, err := a.WithWriteBytes(ctx, []byte(write))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written WriteResult
+	if err := json.Unmarshal(out, &written); err != nil {
+		t.Fatal(err)
+	}
+	if written.TXID == "" {
+		t.Fatal("write did not return a TXID")
+	}
+
+	read := func(minTXID string) ([]byte, error) {
+		req := fmt.Sprintf(`{"descriptor": %s, "sql": "SELECT v FROM t ORDER BY v", "min_txid": %q}`, d, minTXID)
+		return a.WithReadBytes(ctx, []byte(req))
+	}
+	out, err = read(written.TXID)
+	if err != nil {
+		t.Fatalf("read at written TXID %q: %v", written.TXID, err)
+	}
+	var res struct {
+		Rows []struct {
+			Value int `json:"v"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rows) != 2 || res.Rows[0].Value != 7 || res.Rows[1].Value != 42 {
+		t.Fatalf("rows = %v, want values 7 and 42", res.Rows)
+	}
+	if _, err := read("not-a-txid"); walrusderr.ClassOf(err) != walrusderr.ClassInvalidArgument {
+		t.Fatalf("read with malformed min_txid: got %v, want %s", err, walrusderr.ClassInvalidArgument)
 	}
 }
 

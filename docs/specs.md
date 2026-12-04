@@ -40,7 +40,7 @@ Load balancer -> any stateless API -> embedded walrusd runtime
 ### Non-goals for v1
 
 - A dedicated database writer fleet or a central database router.
-- Consul, etcd, Redis, or any separate distributed lock service.
+- A distributed coordinator other than Redis/Valkey in shared deployments.
 - Multiple concurrent writers to one user database.
 - Cross-user/cross-organization transactions.
 - A guarantee that stock Litestream VFS alone provides storage-enforced fencing against malicious or buggy writers.
@@ -48,16 +48,17 @@ Load balancer -> any stateless API -> embedded walrusd runtime
 
 ## 3. Important Litestream constraints
 
-Litestream VFS is a CGO-backed SQLite VFS. In write mode it maintains an ephemeral local write buffer and periodically uploads changed pages as incremental LTX files. It assumes a single writer; it detects competing writers but does not prevent them.
+Litestream maintains SQLite's state as an ordered LTX chain. WALrus uses
+the same TXIDs and LTX format, but stages new LTX files under unique keys
+and disables background publication in runtime sessions. The lease CAS
+selects the complete staged manifest; an immutable object-store marker
+makes that version visible to readers. A writer that loses its lease can
+leave unused staged objects but cannot change the selected history.
 
-This runtime supplies the application-level single-writer coordination that Litestream requires. It must not claim stronger semantics than it implements:
-
-- A conditional lease prevents multiple **well-behaved walrusd runtimes** from intentionally entering write mode at once.
-- A successful flush proves the runtime uploaded its LTX data before releasing the lease.
-- A lost/expired lease cannot cryptographically stop a faulty process that ignores the protocol and continues uploading LTX data.
-- Any future requirement for hard, storage-enforced stale-writer fencing requires a fork/wrapper of Litestream's replica write path or a different storage format.
-
-Litestream already maintains the authoritative logical database state as an ordered LTX chain and transaction ID. Do not add a second, independent source of truth — a duplicate database snapshot per transaction, or an application-defined commit sequence for v1. The one derived index walrusd adds is `replica/manifest.json`, a cache of the replica's own file listing (the same metadata a level LIST returns), written after each confirmed flush and rebuilt from the listing when absent or stale. It never holds SQL page or row data and is never authoritative: a missing, unreadable, or behind manifest falls back to listing and is repaired on the next write.
+The object store remains the durable replica. Redis/Valkey must not roll
+back accepted lease writes: lease records may reference a selected
+manifest whose object-store marker still needs publishing. Applications
+must not write to the reserved replica prefixes directly.
 
 ## 4. Tenant identity and object layout
 
@@ -80,10 +81,10 @@ Bucket layout:
 
 ```text
 <root_prefix>/<database_id>/
-  lease.json
-  replica/                 # Litestream LTX files, its own metadata, and
-                           # manifest.json (walrusd's derived file-listing
-                           # index; rebuilt from a listing if absent/stale)
+  replica/
+    segments/              # immutable LTX deltas
+    manifests/             # complete restore indices, staged before CAS
+    heads/                 # markers ordered newest first
   metadata/schema.json
 ```
 
@@ -102,9 +103,18 @@ path — no conditional-write support required. Leases live in Redis/Valkey
 Backblaze B2, Sliplane) are acceptable as long as reads observe completed
 PUTs (read-after-write) and listings expose the expected LTX state.
 
-The runtime compacts the LTX chain into higher levels (L0 through L7 merge into L8; L9 is Litestream's snapshot level and is never written by a merge, and L8 is the top delta level in this version) and deletes source files whose whole TXID range a higher level covers. A merge runs in a bounded background worker pool under a **separate compaction lease** (`lease.Manager.AcquireKey`), outside the write lease, so a slow compaction never extends a write. The trigger is the durable manifest written by each successful mutation, not a resident-process counter, so eviction of the database VFS does not stop compaction. The durable manifest is updated **under the write lease** before any source file is deleted, so no reader ever plans against a file that is already gone; superseded objects are removed by an opportunistic GC after the retention window. Bucket lifecycle policies are never consulted, so the levels below L8 stay bounded on any plain object store.
+Compaction merges L0 through L7 upward into L8; L9 is reserved for full
+snapshots. Merges stage their output outside the write lease using a
+separate compaction lease. Under the write lease the worker revalidates
+its sources, retains concurrent writes, and selects the new manifest.
+Only files explicitly retired by a committed manifest are eligible for
+deletion, after a grace period measured from publication.
 
-Opening a database reads `replica/manifest.json` instead of probing `HasLTX` and listing ten levels (plus one LIST per level for the restore plan). Legacy replicas without a manifest fall back to listing and are migrated on the next write; a level-0 tail check repairs a level-0 file left unindexed by a failed manifest PUT.
+Opening a database lists at most one head marker and loads its manifest.
+Legacy replicas are readable and migrated on the first write, which
+lists the legacy chain once to recover any unindexed tail. All old
+writers must be stopped before migration; old runtimes cannot read
+post-migration commits.
 
 ## 6. Runtime architecture
 
@@ -157,14 +167,18 @@ Fields:
 - `epoch`: incremented for every successful acquisition; records ownership generations and makes stale activity visible.
 - `state`: `held` or `released`.
 - `expires_at`: upper bound on the lease's intended lifetime, extended by heartbeat renewal while the holder is alive; used for crash recovery/takeover.
+- `head`: recoverable manifest selection(s), preserved across renewal,
+  release, and takeover.
 
 The store's fencing token (minted fresh on every successful write) is the
 CAS token. It is not interchangeable with `epoch`. All store mutations are
 single-key atomic (Lua); CAS is never emulated with read-then-write.
 Lease keys carry no TTL: logical expiry governs takeover, and a TTL firing
 early would hand the lease to a successor while the old owner flushes.
-Run Redis/Valkey with persistence (AOF): a restart that wipes keys lets a
-new owner create while a stale holder still believes it owns the lease.
+Use a dedicated, non-evicting Redis/Valkey deployment with durable writes.
+Do not fail over to a replica that can be missing accepted publication
+updates. Ordinary asynchronous replication alone does not provide this
+guarantee.
 
 ### 7.2 Acquire
 
@@ -210,7 +224,7 @@ The API handler calls a single high-level operation such as:
 
 ```go
 err := runtime.WithWrite(ctx, descriptor, idempotencyKey, func(conn *sql.Conn) error {
-    // BEGIN, SQL work, COMMIT
+    // SQL work only; the runtime owns BEGIN and COMMIT.
     return nil
 })
 ```
@@ -223,21 +237,20 @@ resolve trusted database descriptor
       -> open/refresh remote Litestream VFS state
       -> enable VFS write mode
       -> run and commit SQLite transaction
-      -> disable VFS write mode
-      -> wait for synchronous remote LTX flush to succeed
+      -> disable write mode and synchronously stage the LTX segment
+      -> stage the manifest and select it with lease CAS
+      -> publish its marker in object storage
       -> conditionally release lease
       -> acknowledge success
 ```
 
 The write-mode disable operation is the mandatory flush barrier. The current VFS implementation flushes dirty pages before returning from the disable path and returns an error if synchronization fails. The library must invoke it on the **same connection/VFS instance** that performed the transaction. A generic connection pool must not run the flush or disable operation on a different connection.
 
-If any step from acquisition through flush fails:
-
-- do not report mutation success;
-- do not release the lease until the library has resolved the state or the lease expires;
-- close/discard the VFS instance and temporary write buffer;
-- return a retryable error where appropriate;
-- rely on the idempotency key to make the caller retry safe.
+Before selection the staged state is private and disposable. If the CAS
+response or the subsequent marker write is uncertain, stop renewal and
+retain the candidate. A successor looks up the durable selection and
+publishes its marker before appending. No failed attempt acknowledges a
+mutation; clients retry with the original idempotency key.
 
 Never replace the flush barrier with a fixed sleep. A sync interval schedules work; it does not prove that an upload completed successfully.
 
@@ -247,14 +260,12 @@ Every mutation must carry an idempotency key, unique for `(database_id, logical 
 
 ## 9. Read lifecycle
 
-Reads require no write lease. The runtime opens a read-only Litestream VFS connection to the organization replica and serves only state that Litestream has observed remotely.
-
-Read consistency modes:
-
-- **Remote committed:** default. Read the current remote LTX chain. It sees mutations only after their successful flush.
-- **Read-after-write:** the mutation response includes the remote Litestream TXID; a following read waits/polls until its VFS observes at least that TXID, or routes through the same request-scoped connection before it is closed.
-
-Reads must never depend on an API-instance local cache for correctness. A cache may reduce remote page fetches but must be invalidated/refreshed according to Litestream's update polling and must have a bounded TTL.
+Reads use the newest published object-store manifest, with no Redis
+dependency. Cached sessions are revalidated independently of their
+idle TTL. Local writes invalidate them without waiting for their queries.
+To read at or beyond a write's returned TXID, use `WithReadAt` in Go,
+`minTxid` in Node/Bun, or `min_txid` in the C read request. The read
+waits for the required committed TXID up to its request deadline.
 
 ## 10. Local state, caching, and eviction
 
@@ -387,14 +398,14 @@ Required classified errors:
 | --- | --- |
 | API crashes while lease is held | Lease expires; next request conditionally takes over. The interrupted caller retries with the same idempotency key. |
 | API crashes before flush | The mutation is not acknowledged. Any buffered state is disposable; no later writer assumes it is durable. |
-| Flush fails | Keep or allow lease to expire; return `DB_FLUSH_FAILED`; never release and acknowledge success. |
-| API crashes after flush but before release | The mutation is durable. Later takeover sees it through the LTX chain; idempotency prevents duplication. |
+| LTX staging fails | Close and discard the write session; no commit marker becomes visible. |
+| API crashes after selection but before publication | The successor recovers the selected manifest and publishes its marker. Retry with the same idempotency key. |
 | Concurrent write request | Loser sees held lease, retries with jitter or receives `DB_BUSY`. |
 | Conditional lease conflict | Reread lease object and retry; never blindly retry an overwrite. |
 | Object storage outage | Fail closed for writes. Reads may fail or serve only explicitly allowed cached committed data. |
 | Lease expires during long request | Abort before more writes; do not release based on stale token. New owner takes over only through CAS. |
 | Litestream write conflict | Treat as protocol violation/concurrency incident; discard local state, refresh from remote, and investigate. |
-| API deploy/version skew | All versions must be protocol-compatible; incompatible lease formats require an explicit migration gate. |
+| API deploy/version skew | Stop every old writer before deploying fenced publication. Do not downgrade once a replica has migrated. |
 
 ## 13. Security and tenant isolation
 

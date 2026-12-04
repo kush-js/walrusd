@@ -25,9 +25,12 @@ func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{objects: make(map[string]*memEntry)}
 }
 
-func (m *MemoryStore) Get(_ context.Context, key string) ([]byte, string, error) {
+func (m *MemoryStore) Get(ctx context.Context, key string) ([]byte, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	e, ok := m.objects[key]
 	if !ok {
 		return nil, "", ErrNotFound
@@ -35,9 +38,12 @@ func (m *MemoryStore) Get(_ context.Context, key string) ([]byte, string, error)
 	return append([]byte(nil), e.body...), e.token, nil
 }
 
-func (m *MemoryStore) CreateIfAbsent(_ context.Context, key string, body []byte) (string, error) {
+func (m *MemoryStore) CreateIfAbsent(ctx context.Context, key string, body []byte) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if _, ok := m.objects[key]; ok {
 		return "", ErrAlreadyExists
 	}
@@ -46,9 +52,12 @@ func (m *MemoryStore) CreateIfAbsent(_ context.Context, key string, body []byte)
 	return tok, nil
 }
 
-func (m *MemoryStore) ReplaceIfToken(_ context.Context, key, expectedToken string, body []byte) (string, error) {
+func (m *MemoryStore) ReplaceIfToken(ctx context.Context, key, expectedToken string, body []byte) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	e, ok := m.objects[key]
 	if !ok {
 		return "", ErrNotFound

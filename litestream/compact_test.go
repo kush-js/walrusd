@@ -3,22 +3,29 @@ package litestream
 import (
 	"testing"
 
-	"github.com/superfly/ltx"
+	"walrusd/replica"
 )
 
 func TestManifestNeedsCompaction(t *testing.T) {
+	filesAt := func(levels ...int) []replica.File {
+		files := make([]replica.File, len(levels))
+		for i, level := range levels {
+			files[i].Level = level
+		}
+		return files
+	}
 	tests := []struct {
 		name      string
-		files     []*ltx.FileInfo
+		files     []replica.File
 		threshold int
 		want      bool
 	}{
 		{"empty", nil, 2, false},
-		{"below threshold", []*ltx.FileInfo{{Level: 0}, {Level: 0}}, 2, false},
-		{"level zero over", []*ltx.FileInfo{{Level: 0}, {Level: 0}, {Level: 0}}, 2, true},
-		{"higher level over", []*ltx.FileInfo{{Level: 0}, {Level: 1}, {Level: 1}, {Level: 1}}, 2, true},
-		{"top level ignored", []*ltx.FileInfo{{Level: 8}, {Level: 8}, {Level: 8}}, 2, false},
-		{"snapshot ignored", []*ltx.FileInfo{{Level: 9}, {Level: 9}, {Level: 9}}, 2, false},
+		{"below threshold", filesAt(0, 0), 2, false},
+		{"level zero over", filesAt(0, 0, 0), 2, true},
+		{"higher level over", filesAt(0, 1, 1, 1), 2, true},
+		{"top level ignored", filesAt(8, 8, 8), 2, false},
+		{"snapshot ignored", filesAt(9, 9, 9), 2, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

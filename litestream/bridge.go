@@ -4,22 +4,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	ls "github.com/benbjohnson/litestream"
 	"github.com/psanford/sqlite3vfs"
-	"github.com/superfly/ltx"
+
+	"walrusd/replica"
 )
 
 // wrapperVFS delegates to a litestream VFS and captures each opened main-DB
 // file so the runtime can drive the flush barrier on the exact file the
 // SQLite connection uses (spec §8).
 type wrapperVFS struct {
-	client ls.ReplicaClient
-	inner  *ls.VFS
+	client       ls.ReplicaClient
+	inner        *ls.VFS
+	openUnscoped func(string, sqlite3vfs.OpenFlag) (sqlite3vfs.File, sqlite3vfs.OpenFlag, error)
 
 	fileMu sync.Mutex
 	files  map[string]*ls.VFSFile // filename -> file
@@ -48,10 +53,16 @@ func (w *wrapperVFS) Open(name string, flags sqlite3vfs.OpenFlag) (sqlite3vfs.Fi
 	}
 
 	inner := w.inner
+	var file sqlite3vfs.File
+	var retFlags sqlite3vfs.OpenFlag
+	var err error
 	if sess := w.session(name); sess != nil {
-		inner = sess.inner
+		file, retFlags, err = sess.inner.Open(name, flags)
+	} else if w.openUnscoped != nil && flags&sqlite3vfs.OpenMainDB != 0 {
+		file, retFlags, err = w.openUnscoped(name, flags)
+	} else {
+		file, retFlags, err = inner.Open(name, flags)
 	}
-	file, retFlags, err := inner.Open(name, flags)
 	if err != nil {
 		return nil, retFlags, err
 	}
@@ -117,14 +128,11 @@ type Database struct {
 	Profile       Profile // trusted storage profile (credentials resolved)
 	wrapper       *wrapperVFS
 	client        ls.ReplicaClient // shared by the read and write VFS
-	manifest      ManifestStore    // durable LTX index, written after each flush
+	Objects       replica.Store
 
 	writeMu      sync.Mutex
 	writeVFSName string
 	writeWrapper *wrapperVFS
-
-	maintainMu   sync.Mutex
-	lastMaintain [maxMaintainLevel]time.Time // last compaction per level
 }
 
 // RegisterDatabase registers a unique VFS for one database replica.
@@ -137,18 +145,75 @@ func (b *Bridge) RegisterDatabase(dbKey, replicaPrefix string, p Profile) (*Data
 	if b.files != nil || b.listingTTL > 0 {
 		shared = newCachingClient(client, dbKey, b.files, b.listingTTL)
 	}
-	manifest, err := b.NewManifestStore(replicaPrefix, p)
+	objects, err := replica.NewStore(replica.Config{
+		Provider: p.Provider, Prefix: replicaPrefix, FileRoot: p.FileRoot,
+		Endpoint: p.Endpoint, Region: normalizeS3Region(p.Region), Bucket: p.Bucket,
+		AccessKeyID: p.AccessKeyID, SecretAccessKey: p.SecretAccessKey,
+	})
 	if err != nil {
 		return nil, err
 	}
+	if b.files != nil {
+		objects = &cachedObjects{Store: objects, dbKey: dbKey, cache: b.files}
+	}
 	w := b.newWrapperVFS(shared, false)
-	// Litestream requires a positive poll interval (its monitor builds a
-	// ticker from it) and a positive sync interval when write mode is on.
+	// The host can open a read DSN without a request-scoped Go session.
 	name := fmt.Sprintf("walrusd_%d", globalVFSSeq.Add(1))
 	if err := registerVFS(name, w); err != nil {
 		return nil, fmt.Errorf("litestream: register vfs %s: %w", name, err)
 	}
-	return &Database{Bridge: b, VFSName: name, Key: dbKey, ReplicaPrefix: replicaPrefix, Profile: p, wrapper: w, client: shared, manifest: manifest}, nil
+	d := &Database{Bridge: b, VFSName: name, Key: dbKey, ReplicaPrefix: replicaPrefix, Profile: p, wrapper: w, client: shared, Objects: objects}
+	w.openUnscoped = d.openUnscopedRead
+	return d, nil
+}
+
+func (d *Database) openUnscopedRead(name string, flags sqlite3vfs.OpenFlag) (sqlite3vfs.File, sqlite3vfs.OpenFlag, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, manifest, err := replica.LoadLatest(ctx, d.Objects)
+	if err == nil && manifest == nil {
+		manifest, err = d.LegacyManifest(ctx, false)
+	}
+	if err != nil {
+		return nil, flags, err
+	}
+	if len(manifest.Files) == 0 {
+		return nil, flags, sqlite3vfs.CantOpenError
+	}
+	view := d.View(manifest, "")
+	if err := requireSnapshotStart(ctx, view); err != nil {
+		return nil, flags, err
+	}
+	request := &sessionReplica{ReplicaClient: view}
+	request.setRequest(ctx, false)
+	defer request.clearRequest()
+	inner := d.Bridge.newInnerVFS(request, false)
+	inner.PollInterval = time.Duration(math.MaxInt64)
+	return inner.Open(name, flags)
+}
+
+type cachedObjects struct {
+	replica.Store
+	dbKey string
+	cache *fileCache
+}
+
+func (s *cachedObjects) Open(ctx context.Context, key string, offset, size int64) (io.ReadCloser, error) {
+	if !strings.HasPrefix(key, "segments/") {
+		return s.Store.Open(ctx, key, offset, size)
+	}
+	return s.cache.openRange(ctx, fileKey{dbKey: s.dbKey, objectPath: key}, offset, size, func(ctx context.Context, off, n int64) (io.ReadCloser, error) {
+		return s.Store.Open(ctx, key, off, n)
+	})
+}
+
+func (s *cachedObjects) Delete(ctx context.Context, keys []string) error {
+	for _, key := range keys {
+		if strings.HasPrefix(key, "segments/") {
+			s.cache.drop(fileKey{dbKey: s.dbKey, objectPath: key})
+		}
+	}
+	return s.Store.Delete(ctx, keys)
 }
 
 func (b *Bridge) newWrapperVFS(client ls.ReplicaClient, write bool) *wrapperVFS {
@@ -172,15 +237,13 @@ func (b *Bridge) newInnerVFS(client ls.ReplicaClient, write bool) *ls.VFS {
 	v.CacheSize = b.cfg.VFSPageCacheBytes
 	v.HydrationEnabled = b.cfg.HydrationEnabled
 	v.WriteEnabled = write
-	v.WriteSyncInterval = 0
+	v.WriteSyncInterval = -1 // only the runtime's explicit flush may stage a write
 	return v
 }
 
-// vfsSession is one request-scoped VFS. For manifest-backed opens, inner
-// uses a manifestClient that answers LTXFiles from the durable manifest.
+// vfsSession owns one connection's restore view and request I/O scope.
 type vfsSession struct {
-	inner  *ls.VFS
-	client *manifestClient
+	inner *ls.VFS
 }
 
 func (w *wrapperVFS) registerSession(name string, sess *vfsSession) {
@@ -216,134 +279,6 @@ func (d *Database) ensureWriteVFS() (*wrapperVFS, error) {
 	d.writeVFSName = name
 	d.writeWrapper = w
 	return w, nil
-}
-
-// maxMaintainLevel is the deepest compaction level; level 9 is reserved for
-// snapshots. Eight levels make the chain logarithmic in write count, so
-// cold opens walk a bounded number of LTX files no matter the write volume.
-const maxMaintainLevel = 8
-
-// maintainIntervals is the compaction cadence per destination level
-// (index i = level i+1), mirroring litestream's DefaultCompactionLevels
-// shape: each level aggregates the one below over a longer window. Tests
-// shorten these; production keeps upstream-scale cadence.
-var maintainIntervals = [maxMaintainLevel]time.Duration{
-	30 * time.Second,
-	5 * time.Minute,
-	1 * time.Hour,
-	6 * time.Hour,
-	24 * time.Hour,
-	72 * time.Hour,
-	240 * time.Hour,
-	720 * time.Hour,
-}
-
-// pruneAge is how long a source LTX file stays after a higher level covers
-// it. Readers' page indexes refresh from the replica every poll interval
-// (500ms), so a generous age leaves no reader pointing at pruned files.
-// Tests shorten this.
-var pruneAge = 2 * time.Minute
-
-// maintainBudget caps one maintenance pass so a slow replica cannot pin a
-// write request; unfinished compaction simply runs on a later write.
-const maintainBudget = 10 * time.Second
-
-// Maintain compacts the replica chain and prunes source files already
-// covered by higher levels. walrusd writes one LTX file per transaction;
-// without this the chain grows forever and cold opens walk every file ever
-// written. Levels are compacted on their own cadence so each level
-// aggregates the one below it instead of growing per write.
-//
-// Call only while holding the database lease: compaction and pruning write
-// to the replica, and the lease is what serializes writers. Errors are
-// returned for observability; they must never fail the flushed write.
-func (d *Database) Maintain(ctx context.Context, file *ls.VFSFile) error {
-	d.maintainMu.Lock()
-	var due []int
-	for i, interval := range maintainIntervals {
-		if time.Since(d.lastMaintain[i]) >= interval {
-			d.lastMaintain[i] = time.Now()
-			due = append(due, i)
-		}
-	}
-	d.maintainMu.Unlock()
-	if len(due) == 0 {
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, maintainBudget)
-	defer cancel()
-
-	var errs []error
-	for _, i := range due {
-		if _, err := file.Compact(ctx, i+1); err != nil &&
-			!errors.Is(err, ls.ErrNoCompaction) &&
-			!errors.Is(err, context.Canceled) &&
-			!errors.Is(err, context.DeadlineExceeded) {
-			errs = append(errs, err)
-		}
-		if ctx.Err() != nil {
-			return errors.Join(errs...)
-		}
-	}
-	if err := d.pruneCovered(ctx); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
-}
-
-// pruneCovered deletes source LTX files older than pruneAge whose whole
-// TXID range sits inside one file of the next level. Containment in a
-// single file always holds for our compaction — each Compact merges whole
-// source files into one destination file — so pruning can never remove
-// state a restore plan needs. The newest deletable file per level is kept
-// so every level always has a starting point.
-func (d *Database) pruneCovered(ctx context.Context) error {
-	client := d.writeWrapper.client
-	var errs []error
-	for level := 0; level < maxMaintainLevel; level++ {
-		covered, err := listLTXFiles(ctx, client, level+1)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		sources, err := listLTXFiles(ctx, client, level)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		var stale []*ltx.FileInfo
-		for _, s := range sources {
-			if time.Since(s.CreatedAt) < pruneAge {
-				continue
-			}
-			for _, n := range covered {
-				if n.MinTXID <= s.MinTXID && s.MaxTXID <= n.MaxTXID {
-					stale = append(stale, s)
-					break
-				}
-			}
-		}
-		if len(stale) > 1 {
-			if err := client.DeleteLTXFiles(ctx, stale[:len(stale)-1]); err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// listLTXFiles materializes the file list for one level, ascending.
-func listLTXFiles(ctx context.Context, client ls.ReplicaClient, level int) ([]*ltx.FileInfo, error) {
-	itr, err := client.LTXFiles(ctx, level, 0, false)
-	if err != nil {
-		return nil, err
-	}
-	var infos []*ltx.FileInfo
-	for itr.Next() {
-		infos = append(infos, itr.Item())
-	}
-	return infos, itr.Close()
 }
 
 // Close releases process-local files and process-global VFS registrations

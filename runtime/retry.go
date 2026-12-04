@@ -130,6 +130,9 @@ func isRetryableWrite(err error) bool {
 // read-only database, corruption) must not burn the retry budget re-running
 // a transaction that will fail identically every time.
 func classifySQLError(err error) walrusderr.Class {
+	if class := walrusderr.ClassOf(err); class != "" {
+		return class
+	}
 	if errors.Is(err, litestream.ErrRegistryBusy) {
 		return walrusderr.ClassBusy
 	}
@@ -142,7 +145,7 @@ func classifySQLError(err error) walrusderr.Class {
 		switch se.Code {
 		case sqlite3.ErrBusy, sqlite3.ErrLocked:
 			return walrusderr.ClassBusy
-		case sqlite3.ErrConstraint, sqlite3.ErrRange, sqlite3.ErrMismatch:
+		case sqlite3.ErrError, sqlite3.ErrAuth, sqlite3.ErrConstraint, sqlite3.ErrRange, sqlite3.ErrMismatch:
 			return walrusderr.ClassInvalidArgument
 		case sqlite3.ErrReadonly, sqlite3.ErrPerm, sqlite3.ErrFull,
 			sqlite3.ErrTooBig, sqlite3.ErrCorrupt, sqlite3.ErrNotADB:

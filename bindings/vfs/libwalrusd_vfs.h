@@ -21,10 +21,17 @@ extern const char *_GoStringPtr(_GoString_ s);
 /* Start of preamble from import "C" comments.  */
 
 
-#line 16 "main.go"
+#line 20 "main.go"
 
 #include "binding/sqlite3.h"
+#include "binding/sqlite3ext.h"
 #include "binding/sqlite3vfs.h"
+
+SQLITE_EXTENSION_INIT3
+
+static int walrusdVFSNameInUse(const char *name) {
+	return sqlite3_vfs_find(name) != 0;
+}
 
 #line 1 "cgo-generated-wrapper"
 
