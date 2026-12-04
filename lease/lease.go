@@ -505,6 +505,9 @@ func (m *Manager) renew(ctx context.Context, held *Held) bool {
 		return false
 	}
 	defer held.op.unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 	rec, version, loss := held.snapshot()
 	now := m.cfg.now()
 	next := now.Add(m.cfg.Duration)
@@ -517,7 +520,10 @@ func (m *Manager) renew(ctx context.Context, held *Held) bool {
 		return false
 	}
 	rec.ExpiresAt = next
-	ctx, cancel := context.WithTimeout(ctx, min(remaining, leaseStoreTimeout))
+	// Stopping renewal prevents the next heartbeat, not the receipt of an
+	// in-flight CAS. Release waits for this bounded operation to learn which
+	// fencing token the store accepted.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, leaseStoreTimeout))
 	defer cancel()
 	return m.replaceHeld(ctx, held, rec, version, "renew lease") == nil
 }
